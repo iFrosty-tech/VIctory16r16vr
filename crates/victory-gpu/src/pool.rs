@@ -19,8 +19,8 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::c_void;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{LazyLock, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{GUID, HRESULT, IUnknown, Interface};
@@ -35,6 +35,14 @@ const SPARE_KEPT: usize = 64;
 /// The same of blocks of staging buffers, which are the PC's memory: run
 /// crash-1 held 5.2 GB of them.
 const STAGING_KEPT: usize = 8;
+
+/// The most empty staging blocks kept: [`STAGING_KEPT`], and 2 (128 MiB)
+/// where little RAM limits the budgets (`residency::limited_host_ram`). An
+/// empty block holds no piece that is not rested ([`REST`]), so letting it go
+/// sooner frees nothing the card may still read.
+fn staging_kept(limited: bool) -> usize {
+    if limited { 2 } else { STAGING_KEPT }
+}
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
@@ -43,7 +51,12 @@ static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
     if !crate::residency::on() {
-        SPARES.store(spares(memory, crate::host::keep_freed()), Ordering::Relaxed);
+        let limit = spares(memory, crate::host::keep_freed());
+        SPARES.store(limit, Ordering::Relaxed);
+        let limited = crate::residency::limited_host_ram();
+        if let Ok(mut pool) = STAGING.try_lock() {
+            idle_staging(&mut pool, now(), limit, limited);
+        }
         return;
     }
     // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox c64fc9b4/e94d277a: fewer
@@ -65,6 +78,17 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             limit
         };
         pool.reclaim(tick, staging_limit, true);
+    }
+}
+
+/// Without `VICTORY_RESIDENCY=1`, at [`room`]'s tick: where little RAM limits
+/// the budgets, idle staging blocks (the PC's memory) past `limit` are let go
+/// now, not at the pool's next piece. (How short of memory the system is, is
+/// asked only with `VICTORY_RESIDENCY=1`: it would also let go of the spare
+/// scratch, which stays.)
+fn idle_staging<B: Clone>(pool: &mut Pool<B>, now: u64, limit: usize, limited: bool) {
+    if limited {
+        pool.reclaim(now, limit, true);
     }
 }
 
@@ -357,7 +381,11 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
-static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
+static STAGING: LazyLock<Mutex<Pool<Upload>>> = LazyLock::new(|| {
+    Mutex::new(Pool::new(
+        staging_kept(crate::residency::limited_host_ram()),
+    ))
+});
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -766,6 +794,35 @@ mod tests {
         pool.give(held, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+    }
+
+    #[test]
+    fn a_staging_pool_on_little_ram_keeps_2_empty_blocks() {
+        let mut pool: Pool<usize> = Pool::new(staging_kept(true));
+        for i in 0..12 {
+            pool.add(i, 0);
+        }
+        pool.reclaim(0, SPARE_KEPT, true);
+        assert_eq!(pool.blocks(), 2);
+        assert_eq!(staging_kept(false), STAGING_KEPT);
+    }
+
+    #[test]
+    fn little_ram_lets_idle_staging_blocks_go_at_the_tick() {
+        let mut pool: Pool<usize> = Pool::new(STAGING_KEPT);
+        for i in 0..12 {
+            pool.add(i, 0);
+        }
+        idle_staging(&mut pool, 0, SPARE_KEPT, false);
+        assert_eq!(
+            pool.blocks(),
+            12,
+            "without little RAM they wait for the next piece, as before"
+        );
+        idle_staging(&mut pool, 0, SPARE_KEPT, true);
+        assert_eq!(pool.blocks(), STAGING_KEPT);
+        idle_staging(&mut pool, 0, SPARE, true);
+        assert_eq!(pool.blocks(), SPARE);
     }
 
     #[test]
