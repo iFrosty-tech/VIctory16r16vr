@@ -38,8 +38,18 @@ most 2 empty ones are kept instead of up to 8, and those past that go at the
 next once-a-second check (not with `VICTORY_SWEEP=0`), not at the next texture
 staged (`crates/victory-gpu/src/pool.rs`). Idle buffers that snapshot what
 shaders will write are kept for reuse up to 256 MiB in all instead of 512 MiB;
-the largest always stays (`crates/victory-gpu/src/shadow.rs`, `give_back`). The
-bury lag stays 64 and the spare scratch 1 GiB: both guard against device
+the largest always stays (`crates/victory-gpu/src/shadow.rs`, `give_back`).
+Windows of title memory outside buffers are cut on a 1 MiB grid instead of
+4 MiB where the ask gives a length, and begin near the ask instead of at the
+4 MiB line below it where it does not (`crates/victory-gpu/src/shadow.rs`,
+`grid`, `tails_for`). `VICTORY_WINDOW_KB=4096` keeps the 4 MiB grid and
+`VICTORY_WINDOW_TAILS=0` the windows of asks without a length; both together
+keep the old windows. Idle windows are let go with a budget of 256 MiB
+(`VICTORY_WINDOW_BUDGET_MB`, `0`: none): with a working set of half the RAM
+or more they go after 2 s instead of 5 to 10 s (with 2 GiB or more free), the
+newest 128 MiB kept; with a quarter, up to 256 MiB of them stay that would
+have gone.
+The bury lag stays 64 and the spare scratch 1 GiB: both guard against device
 losses. Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number
 (`apps/victory/src/warm.rs`).

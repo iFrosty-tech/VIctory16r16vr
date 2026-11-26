@@ -2988,18 +2988,37 @@ pub(crate) fn window_use() -> [u64; 8] {
 }
 
 /// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
-/// keeps today's sweep. A positive value caps the copies only in the Watch
+/// keeps today's sweep (unset: [`LITTLE_RAM_WINDOW_BUDGET`] where little RAM
+/// limits the budgets). A positive value caps the copies only in the Watch
 /// and High RAM bands; Calm is unchanged.
 fn window_budget() -> Option<u64> {
     static MB: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
     *MB.get_or_init(|| {
-        std::env::var("VICTORY_WINDOW_BUDGET_MB")
-            .ok()
-            .and_then(|v| v.trim().parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .map(|v| v.saturating_mul(1 << 20))
+        let asked = std::env::var("VICTORY_WINDOW_BUDGET_MB").ok();
+        budget_for(asked.as_deref(), crate::residency::limited_host_ram())
     })
 }
+
+/// The budget in bytes for `VICTORY_WINDOW_BUDGET_MB` (`asked`, in MiB):
+/// `0` none; unset or not a number, none, or [`LITTLE_RAM_WINDOW_BUDGET`]
+/// where little RAM limits the budgets (`limited`).
+fn budget_for(asked: Option<&str>, limited: bool) -> Option<u64> {
+    match asked.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(mb) => Some(mb.saturating_mul(1 << 20)),
+        None if limited => Some(LITTLE_RAM_WINDOW_BUDGET),
+        None => None,
+    }
+}
+
+/// The budget where little RAM limits the budgets
+/// (`residency::limited_host_ram`) and `VICTORY_WINDOW_BUDGET_MB` sets none.
+/// There a run is in the Watch band at least (a working set of a quarter of
+/// the RAM), where this keeps up to 256 MiB of idle copies the sweep would
+/// let go; in the High band (half of it, some 8 GB of 16) idle copies go
+/// after 2 s, not 5 or 10 s as with 2 GiB or more free, the newest 128 MiB
+/// of them kept.
+const LITTLE_RAM_WINDOW_BUDGET: u64 = 256 << 20;
 
 /// Oldest eligible copies to remove until their unique bytes fit `keep`.
 /// Entries are `(last-used moment, bytes, unique copy identity)`, already
@@ -5375,25 +5394,36 @@ const WINDOW: u64 = 4 << 20;
 /// window ends nearer to what is read. An ask without a length keeps the
 /// 4 MiB grid whatever is set: a root view reads from its address to its
 /// window's end, and mesh streams bound that way reach megabytes.
-/// shortcut: the default stays 4 MiB until a run with the memory line's
-/// window counts has shown what the finer grids give; the same memory
-/// asked for with different ranges then lies in more than one window.
+/// Where little RAM limits the budgets (`residency::limited_host_ram`) the
+/// default is 1 MiB ([`LITTLE_RAM_WINDOW`]); `VICTORY_WINDOW_KB=4096` keeps
+/// 4 MiB there.
+/// shortcut: elsewhere the default stays 4 MiB until a run with the memory
+/// line's window counts has shown what the finer grids give (on a smaller
+/// PC the 1 MiB comes ahead of that run: its RAM matters more); the same
+/// memory asked for with different ranges then lies in more than one
+/// window.
 fn window() -> u64 {
     static GRID: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *GRID.get_or_init(|| {
         let kb = std::env::var("VICTORY_WINDOW_KB").ok().and_then(|v| v.trim().parse::<u64>().ok());
-        grid(kb)
+        grid(kb, crate::residency::limited_host_ram())
     })
 }
 
 /// The window grid in bytes for a setting in KiB: a power of two from
-/// 64 KiB to 4 MiB, 4 MiB for anything else.
-fn grid(kb: Option<u64>) -> u64 {
+/// 64 KiB to 4 MiB; for anything else 4 MiB, or [`LITTLE_RAM_WINDOW`] where
+/// little RAM limits the budgets (`limited`).
+fn grid(kb: Option<u64>, limited: bool) -> u64 {
     match kb {
         Some(kb) if kb.is_power_of_two() && (64..=4096).contains(&kb) => kb << 10,
+        _ if limited => LITTLE_RAM_WINDOW,
         _ => WINDOW,
     }
 }
+
+/// The grid where little RAM limits the budgets
+/// (`residency::limited_host_ram`) and `VICTORY_WINDOW_KB` does not set one.
+const LITTLE_RAM_WINDOW: u64 = 1 << 20;
 
 /// The window (start, bytes) of title memory for an ask of `[address,
 /// end)` on a grid of `grid` bytes.
@@ -5411,7 +5441,9 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// window is the cell's tail from the ask's step on ([`TAIL_STEP`]); an ask
 /// lower in the cell later makes a longer tail, which every ask from then
 /// on takes, and the shorter one goes when nothing holds it any more.
-/// shortcut: off unless `VICTORY_WINDOW_TAILS=1`. A longer tail is another
+/// shortcut: off unless `VICTORY_WINDOW_TAILS=1`, but on where little RAM
+/// limits the budgets (`residency::limited_host_ram`; there
+/// `VICTORY_WINDOW_TAILS=0` turns it off). A longer tail is another
 /// host buffer than the shorter one: what was bound to the shorter stays
 /// right only because every list brings up to date the copy it bound
 /// (`draw.rs` keeps a root view's copy with its slot). It pays only
@@ -5420,7 +5452,23 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// tail is that.
 fn tails() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| {
+        let asked = std::env::var_os("VICTORY_WINDOW_TAILS");
+        tails_for(
+            asked.as_deref().and_then(|v| v.to_str()),
+            crate::residency::limited_host_ram(),
+        )
+    })
+}
+
+/// `VICTORY_WINDOW_TAILS` (`asked`): `1` on, `0` off; anything else, or
+/// unset, on only where little RAM limits the budgets (`limited`).
+fn tails_for(asked: Option<&str>, limited: bool) -> bool {
+    match asked {
+        Some("1") => true,
+        Some("0") => false,
+        _ => limited,
+    }
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,
@@ -5753,8 +5801,8 @@ pub(crate) fn exact_line(frames: f64) {
 #[cfg(test)]
 mod window_tests {
     use super::{
-        WINDOW, cover, default_card_limits_mb, grid, holder, longest_tail, resolve_card_limits,
-        tail_of, window_of, window_victims,
+        WINDOW, budget_for, cover, default_card_limits_mb, grid, holder, longest_tail,
+        resolve_card_limits, tail_of, tails_for, window_of, window_victims,
     };
 
     #[test]
@@ -5880,14 +5928,70 @@ mod window_tests {
     /// leaves the grid as it was.
     #[test]
     fn the_grid_is_a_power_of_two_or_the_default() {
-        assert_eq!(grid(None), WINDOW);
-        assert_eq!(grid(Some(4096)), WINDOW);
-        assert_eq!(grid(Some(1024)), 1 << 20);
-        assert_eq!(grid(Some(256)), 256 << 10);
-        assert_eq!(grid(Some(64)), 64 << 10);
+        assert_eq!(grid(None, false), WINDOW);
+        assert_eq!(grid(Some(4096), false), WINDOW);
+        assert_eq!(grid(Some(1024), false), 1 << 20);
+        assert_eq!(grid(Some(256), false), 256 << 10);
+        assert_eq!(grid(Some(64), false), 64 << 10);
         for bad in [0, 32, 100, 1000, 8192] {
-            assert_eq!(grid(Some(bad)), WINDOW, "{bad}");
+            assert_eq!(grid(Some(bad), false), WINDOW, "{bad}");
         }
+    }
+
+    /// Where little RAM limits the budgets the grid is 1 MiB unless set:
+    /// `VICTORY_WINDOW_KB=4096` keeps 4 MiB, and anything else not taken
+    /// leaves the 1 MiB.
+    #[test]
+    fn little_ram_cuts_windows_on_a_1_mib_grid() {
+        assert_eq!(grid(None, true), 1 << 20);
+        assert_eq!(grid(Some(4096), true), WINDOW);
+        assert_eq!(grid(Some(256), true), 256 << 10);
+        for bad in [0, 32, 100, 1000, 8192] {
+            assert_eq!(grid(Some(bad), true), 1 << 20, "{bad}");
+        }
+    }
+
+    /// Tails are on where little RAM limits the budgets unless
+    /// `VICTORY_WINDOW_TAILS=0`; elsewhere only with `1`, as before.
+    #[test]
+    fn little_ram_makes_tails_unless_turned_off() {
+        assert!(tails_for(None, true));
+        assert!(tails_for(Some("1"), true));
+        assert!(tails_for(Some("yes"), true));
+        assert!(!tails_for(Some("0"), true));
+    }
+
+    /// Where little RAM limits the budgets idle windows are capped at
+    /// 256 MiB under pressure unless `VICTORY_WINDOW_BUDGET_MB` says
+    /// otherwise; `0` is none.
+    #[test]
+    fn little_ram_caps_idle_windows_at_256_mib() {
+        const M: u64 = 1 << 20;
+        assert_eq!(budget_for(None, true), Some(256 * M));
+        assert_eq!(budget_for(Some("x"), true), Some(256 * M));
+        assert_eq!(budget_for(Some("0"), true), None);
+        assert_eq!(budget_for(Some(" 64 "), true), Some(64 * M));
+    }
+
+    #[test]
+    fn enough_ram_caps_idle_windows_only_when_asked() {
+        const M: u64 = 1 << 20;
+        assert_eq!(budget_for(None, false), None);
+        assert_eq!(budget_for(Some("x"), false), None);
+        assert_eq!(budget_for(Some("0"), false), None);
+        assert_eq!(budget_for(Some(" 64 "), false), Some(64 * M));
+        assert_eq!(
+            budget_for(Some("18446744073709551615"), false),
+            Some(u64::MAX)
+        );
+    }
+
+    #[test]
+    fn enough_ram_makes_tails_only_when_asked() {
+        assert!(!tails_for(None, false));
+        assert!(tails_for(Some("1"), false));
+        assert!(!tails_for(Some("0"), false));
+        assert!(!tails_for(Some("yes"), false));
     }
 
     /// A window holds its ask and is cut on the grid; on the default grid
