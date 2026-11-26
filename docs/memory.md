@@ -59,6 +59,21 @@ other run of an A/B. With `VICTORY_RESIDENCY=1` the rule is the one it had:
 128 MiB of spare scratch; `VICTORY_RESIDENCY_LIMITED=0` has no effect with
 `VICTORY_RESIDENCY=1`.
 
+### Switches to try on a smaller PC
+
+None of these is set by default, on any PC: measure each with an A/B before
+relying on it.
+
+- `VICTORY_EARLY_PIPELINES=0`: no title pipeline is started when the title
+  creates it (`crates/victory-gpu/src/pipeline/library.rs`, `early_start`).
+  Those earlier runs drew with (`early-pipelines.txt`, which only grows, up
+  to 100,000) are then made when a draw first asks for them, not while the
+  title loads, so those this run never draws take no memory; the first
+  frames in a place wait for theirs or leave a draw out. The list is still
+  kept, for `victory warm --used`. It wins over `VICTORY_EARLY_ALL=1`, which
+  the log then says is ignored. The log's `title pipelines listed for an
+  early start, which is off` line says it is set.
+
 ## Running
 
 The log goes to standard error (`crates/victory-core/src/logging.rs`). Keep it

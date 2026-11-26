@@ -763,23 +763,57 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
             .and_then(|d| std::fs::read_to_string(d.join(EARLY_FILE)).ok())
             .unwrap_or_default();
         let set: HashSet<String> = listed.lines().filter(|l| !l.is_empty()).map(str::to_owned).collect();
-        tracing::info!(pipelines = set.len(), "title pipelines to start early");
+        if early_start() {
+            tracing::info!(pipelines = set.len(), "title pipelines to start early");
+        } else {
+            tracing::info!(
+                pipelines = set.len(),
+                "title pipelines listed for an early start, which is off (VICTORY_EARLY_PIPELINES=0)"
+            );
+        }
         *used = Some(set);
     }
     used
 }
 
-/// Whether the title pipeline with `key` was requested in this or an earlier run.
+/// Whether the title pipeline with `key` was requested in this or an earlier
+/// run, and is to be started at its creation ([`early_start`]).
 ///
 /// `VICTORY_EARLY_ALL=1`: every title pipeline is started at creation,
 /// requested before or not, so that the driver's own cache holds it for
 /// later runs.
 pub(crate) fn wanted_early(key: &str) -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
-    if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
-        return true;
-    }
-    used().as_ref().is_some_and(|s| s.contains(key))
+    let all = *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1"));
+    early_for(early_start(), all, || {
+        used().as_ref().is_some_and(|s| s.contains(key))
+    })
+}
+
+/// Whether title pipelines are started at their creation at all: on unless
+/// `VICTORY_EARLY_PIPELINES=0`. Off, those earlier runs drew with are made
+/// when a draw first asks for one, not while the title loads, so those this
+/// run never draws are not made and do not take memory; the first frames
+/// in a place wait for theirs ([`super::make`]'s budget) or leave a draw out.
+/// The list is kept as before ([`note_used`]), for `victory warm --used`
+/// and for when it is on again. Off wins over `VICTORY_EARLY_ALL=1`, which
+/// is then said to be ignored.
+fn early_start() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_EARLY_PIPELINES").is_none_or(|v| v != "0");
+        if !on && std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1") {
+            tracing::warn!("VICTORY_EARLY_ALL=1 is ignored: VICTORY_EARLY_PIPELINES=0 turns the early start off");
+        }
+        on
+    })
+}
+
+/// Whether a title pipeline is started at its creation: with the early
+/// start `on`, all of them (`all`) or those `listed`; `listed` is asked
+/// only then.
+fn early_for(on: bool, all: bool, listed: impl FnOnce() -> bool) -> bool {
+    on && (all || listed())
 }
 
 /// A draw or dispatch requested the title pipeline with `key`.
@@ -794,6 +828,23 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `VICTORY_EARLY_PIPELINES=0` starts none early, `VICTORY_EARLY_ALL=1`
+    /// or not, and does not look at the list.
+    #[test]
+    fn the_early_start_off_starts_none() {
+        let not_asked = || -> bool { panic!("the list was asked") };
+        assert!(!early_for(false, false, not_asked));
+        assert!(!early_for(false, true, not_asked));
+    }
+
+    #[test]
+    fn the_early_start_on_starts_the_listed_or_all() {
+        assert!(early_for(true, false, || true));
+        assert!(!early_for(true, false, || false));
+        let not_asked = || -> bool { panic!("the list was asked") };
+        assert!(early_for(true, true, not_asked));
+    }
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {
