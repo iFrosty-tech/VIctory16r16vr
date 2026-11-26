@@ -377,7 +377,7 @@ static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// title memory). Kept are: empty blocks of textures ([`crate::pool`]) below
 /// 85 % of the card's budget, windows of title memory and staging buffers
 /// for five minutes with 12 GiB of the PC's memory free, and 1 GiB of
-/// scratch chunks.
+/// scratch chunks (128 MiB with `VICTORY_RESIDENCY=1` on a smaller PC).
 /// Whether a list always has a view heap and a sampler heap bound, ours of
 /// one slot for one the title did not set (, from
 /// codec-d/cool_fox 641835a4; off by default).
@@ -609,9 +609,17 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
+        let (residency, limited) = (crate::residency::on(), crate::residency::limited_host_ram());
+        let default = bury_lag_default(residency, limited);
         std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
     })
+}
+
+/// 16 only where it was before, with `VICTORY_RESIDENCY=1` on a smaller PC:
+/// the budgets that little RAM limits on its own keep 64, until a run shows
+/// 16 holds without device losses.
+fn bury_lag_default(residency: bool, limited: bool) -> u64 {
+    if residency && limited { 16 } else { 64 }
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
@@ -2155,6 +2163,24 @@ const SPARE_MOST: u64 = 128 << 20;
 /// The same with [`keep_freed`].
 const SPARE_KEPT: u64 = 1 << 30;
 
+/// The most bytes of chunks kept while no list holds them ([`spare_limit_for`]).
+fn spare_limit() -> u64 {
+    let (residency, limited) = (crate::residency::on(), crate::residency::limited_host_ram());
+    spare_limit_for(keep_freed(), residency, limited)
+}
+
+/// [`SPARE_KEPT`] with [`keep_freed`], also where little RAM limits the
+/// budgets on its own: it guards against the device losses `keep_freed`
+/// names, as the bury lag does ([`bury_lag_default`]). [`SPARE_MOST`]
+/// without it, and with `VICTORY_RESIDENCY=1` on a smaller PC, as before.
+fn spare_limit_for(keep: bool, residency: bool, limited: bool) -> u64 {
+    if keep && !(residency && limited) {
+        SPARE_KEPT
+    } else {
+        SPARE_MOST
+    }
+}
+
 /// Whether lists share their scratch chunks: a list takes a chunk when it
 /// first needs one, a small one first, and gives all of them back when it
 /// is reset or dropped, for the next list. Before, a list kept every chunk
@@ -2234,8 +2260,7 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
             let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
-                spare.give(chunk, size, limit)
+                spare.give(chunk, size, spare_limit())
             } else {
                 Some(chunk)
             };
@@ -11270,6 +11295,27 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(ram_idle_ms(Some(0)), 2_000);
         // Missing falls back to normal
         assert_eq!(ram_idle_ms(None), 10_000);
+    }
+
+    #[test]
+    fn the_bury_lag_stays_64_when_little_ram_limits_the_budgets() {
+        assert_eq!(super::bury_lag_default(false, true), 64);
+        assert_eq!(super::bury_lag_default(false, false), 64);
+        assert_eq!(super::bury_lag_default(true, false), 64);
+        // `VICTORY_RESIDENCY=1` on a smaller PC, as before.
+        assert_eq!(super::bury_lag_default(true, true), 16);
+    }
+
+    #[test]
+    fn spare_scratch_stays_1_gib_when_little_ram_limits_the_budgets() {
+        use super::{SPARE_KEPT, SPARE_MOST, spare_limit_for};
+        assert_eq!(spare_limit_for(true, false, true), SPARE_KEPT);
+        assert_eq!(spare_limit_for(true, false, false), SPARE_KEPT);
+        assert_eq!(spare_limit_for(true, true, false), SPARE_KEPT);
+        // `VICTORY_RESIDENCY=1` on a smaller PC and `VICTORY_KEEP_FREED=0`, as before.
+        assert_eq!(spare_limit_for(true, true, true), SPARE_MOST);
+        assert_eq!(spare_limit_for(false, false, false), SPARE_MOST);
+        assert_eq!(spare_limit_for(false, true, true), SPARE_MOST);
     }
 }
 

@@ -2269,7 +2269,7 @@ impl State {
             Some(mb) => mb << 20,
             None => {
                 let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
-                // (`VICTORY_RESIDENCY=1` with 32 GiB of RAM or less: 128 MiB.)
+                // (With the budgets of a smaller PC: 128 MiB; `limited_host_ram`.)
                 if crate::residency::limited_host_ram() { base.min(128 << 20) } else { base }
             }
         };

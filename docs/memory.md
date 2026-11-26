@@ -24,6 +24,19 @@ so it costs frame time. Use two kinds of run:
   `VICTORY_MEMORY_CATEGORIES=1`. Read where the memory is; ignore frame time.
 - **Frame-time run:** both switches unset. Read frame time and the memory line.
 
+### Budgets of a smaller PC
+
+With 20 GiB of RAM or less, a run uses the budgets of a smaller PC on its own
+(`crates/victory-gpu/src/residency.rs`, `limited_host_ram`): textures are
+staged and sent ahead in smaller amounts, and system-RAM caches are not kept
+for five minutes when 12 GiB or more is free (rare on such a PC). The bury lag
+stays 64 and the spare scratch 1 GiB: both guard against device losses.
+`VICTORY_RESIDENCY_LIMITED=0` keeps the budgets of a larger PC: use it for the
+other run of an A/B. With `VICTORY_RESIDENCY=1` the rule is the one it had:
+32 GiB or less, or `VICTORY_RESIDENCY_LIMITED=1`, with a bury lag of 16 and
+128 MiB of spare scratch; `VICTORY_RESIDENCY_LIMITED=0` has no effect with
+`VICTORY_RESIDENCY=1`.
+
 ## Running
 
 The log goes to standard error (`crates/victory-core/src/logging.rs`). Keep it
@@ -51,6 +64,7 @@ the highest value seen for the process figures.
 
 | Line starts with | What it tells |
 | --- | --- |
+| `host RAM budgets: ` | Once, at first use, early in the run: whether the budgets of a smaller PC apply (`limited`), and the PC's RAM. |
 | `memory: ` | Private bytes, how much of it is in physical memory (the working set), and what the PC has free and left to commit. |
 | `video memory as the system counts it, with the memory line` | The card's own memory and *the PC's shared with the card*: its budget and how much is in use. On a 16 GB PC this budget is about half the RAM. |
 | `memory map (` | Committed bytes by kind and how much of each is in physical memory. |

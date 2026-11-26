@@ -9,7 +9,11 @@
 //! staging blocks for textures picked by index below 1 GiB. With 32 GiB of RAM
 //! or less (or `VICTORY_RESIDENCY_LIMITED=1`) the budgets of a smaller PC.
 //! Off, nothing here changes anything, except that for 500 ms after the card
-//! refused memory (E_OUTOFMEMORY) the texture pass stops ([`upload_refused`]).
+//! refused memory (E_OUTOFMEMORY) the texture pass stops ([`upload_refused`]),
+//! and that with 20 GiB of RAM or less the budgets of a smaller PC apply on
+//! their own ([`limited_host_ram`]; `VICTORY_RESIDENCY_LIMITED=0`: not), but
+//! for the bury lag (`host::bury_lag`), which stays 64, and the spare scratch
+//! (`host::spare_limit`), which stays 1 GiB.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -113,12 +117,32 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
     has_growth_reserve(sample_commit(now), bake)
 }
 
+/// The budgets of a smaller PC (the module's doc; the callers name what they
+/// lower). Asked once, and logged then.
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
     *LIMITED.get_or_init(|| {
-        on() && (std::env::var_os("VICTORY_RESIDENCY_LIMITED").is_some_and(|v| v == "1")
-            || memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+        let asked = std::env::var_os("VICTORY_RESIDENCY_LIMITED");
+        let total = memory_status().map(|s| s.ullTotalPhys);
+        let limited = limited_for(on(), asked.as_deref().and_then(|v| v.to_str()), total);
+        tracing::info!(
+            limited,
+            residency = on(),
+            physical_total_mib = total.map(|bytes| bytes >> 20),
+            "host RAM budgets: those of a smaller PC when limited"
+        );
+        limited
     })
+}
+
+/// With 20 GiB of RAM or less (`asked`, `VICTORY_RESIDENCY_LIMITED`, `0`: not).
+/// With `VICTORY_RESIDENCY=1` as before: with 32 GiB or less, or `1`.
+fn limited_for(residency: bool, asked: Option<&str>, total_phys: Option<u64>) -> bool {
+    if residency {
+        asked == Some("1") || total_phys.is_some_and(|total| total <= 32 * GIB)
+    } else {
+        asked != Some("0") && total_phys.is_some_and(|total| total <= 20 * GIB)
+    }
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
@@ -229,5 +253,28 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    #[test]
+    fn twenty_gib_of_ram_or_less_limits_the_budgets_without_the_residency_switch() {
+        assert!(limited_for(false, None, Some(16 * GIB - 300 * MIB)));
+        assert!(limited_for(false, None, Some(20 * GIB)));
+        assert!(!limited_for(false, None, Some(20 * GIB + 1)));
+        assert!(!limited_for(false, None, Some(32 * GIB)));
+        assert!(!limited_for(false, None, None));
+        // `VICTORY_RESIDENCY_LIMITED=0` turns the automatic choice off.
+        assert!(!limited_for(false, Some("0"), Some(16 * GIB)));
+        // `=1` still forces the budgets only with `VICTORY_RESIDENCY=1`.
+        assert!(!limited_for(false, Some("1"), Some(64 * GIB)));
+    }
+
+    #[test]
+    fn the_residency_switch_keeps_its_32_gib_rule() {
+        assert!(limited_for(true, None, Some(16 * GIB)));
+        assert!(limited_for(true, None, Some(32 * GIB)));
+        assert!(!limited_for(true, None, Some(32 * GIB + 1)));
+        assert!(!limited_for(true, None, None));
+        assert!(limited_for(true, Some("1"), Some(64 * GIB)));
+        assert!(limited_for(true, Some("0"), Some(16 * GIB)));
     }
 }
