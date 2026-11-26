@@ -848,6 +848,48 @@ fn log_memory_map() {
     );
 }
 
+/// The memory line of host lists: how many are where (`at`, by
+/// [`crate::host::Where`]), the sum of each alive list's most calls in one
+/// recording (`calls`), and, since the last line (`recent`), recordings,
+/// their calls, and the most in one.
+fn host_lists_text(at: &[u64], calls: u64, recent: [u64; 3]) -> String {
+    let [recordings, recorded, most] = recent;
+    format!(
+        "memory, host lists: {} alive: {} idle in the pool, {} parked on title lists, {} in \
+         flight, {} buried, {} elsewhere (being recorded, queued, not used yet, the host's own); \
+         calls recorded between two resets, standing in for the size of their allocators: {} the \
+         sum of each alive list's most; since the last line {} recordings of {} calls, the most \
+         {} in one",
+        at.iter().sum::<u64>(),
+        at[1],
+        at[2],
+        at[3],
+        at[4],
+        at[0],
+        calls,
+        recordings,
+        recorded,
+        most
+    )
+}
+
+#[cfg(test)]
+mod host_lists_tests {
+    /// The counts are printed by name, alive being their sum.
+    #[test]
+    fn the_host_list_line_names_each_count() {
+        let text = super::host_lists_text(&[5, 1, 2, 3, 4], 900, [6, 70, 30]);
+        assert_eq!(
+            text,
+            "memory, host lists: 15 alive: 1 idle in the pool, 2 parked on title lists, 3 in \
+             flight, 4 buried, 5 elsewhere (being recorded, queued, not used yet, the host's \
+             own); calls recorded between two resets, standing in for the size of their \
+             allocators: 900 the sum of each alive list's most; since the last line 6 \
+             recordings of 70 calls, the most 30 in one"
+        );
+    }
+}
+
 /// Logs where the memory is: the process and the PC, then what this crate
 /// holds by kind (alive now), then the host buffers made since the start.
 fn log_memory() {
@@ -1025,6 +1067,12 @@ fn log_memory() {
         mb(own[3]),
         own[7],
     );
+    // Host lists by where they are, and what they recorded (their
+    // allocators keep the memory of their largest recording).
+    let at: Vec<u64> = crate::host::WHERE.iter().map(|w| w.load(Relaxed)).collect();
+    let calls = crate::host::CALLS[0].load(Relaxed);
+    let recent = [1, 2, 3].map(|i| crate::host::CALLS[i].swap(0, Relaxed));
+    tracing::info!("{}", host_lists_text(&at, calls, recent));
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.

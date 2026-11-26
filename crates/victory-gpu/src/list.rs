@@ -255,7 +255,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _)) => {
+            list.is(crate::host::Where::Elsewhere);
+            Some(list)
+        }
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -282,6 +285,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
+            host.is(crate::host::Where::Idle);
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         }
@@ -403,6 +407,7 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
         // A new host list is open; the title's next call on its list is a
         // reset, which wants it closed.
         fresh.close();
+        fresh.is(crate::host::Where::Parked);
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
@@ -475,6 +480,7 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         // A new host list is open; the title's next call on its list is a
         // reset, which wants it closed.
         fresh.close();
+        fresh.is(crate::host::Where::Parked);
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.

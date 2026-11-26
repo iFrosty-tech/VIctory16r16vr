@@ -44,11 +44,38 @@ pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     any: AtomicBool,
     held: Mutex<Held>,
+    /// Calls on the list since [`Rec::take_calls`] (diagnostics builds,
+    /// for the memory line).
+    #[cfg(feature = "diagnostics")]
+    calls: std::sync::atomic::AtomicU64,
 }
 
 impl Rec {
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self { list, any: AtomicBool::new(false), held: Mutex::new(Held(Vec::new())) }
+        Self {
+            list,
+            any: AtomicBool::new(false),
+            held: Mutex::new(Held(Vec::new())),
+            #[cfg(feature = "diagnostics")]
+            calls: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// One more call on the list. One thread records a list at a time, so
+    /// a plain load and store does, without a locked add on every call.
+    fn called(&self) {
+        #[cfg(feature = "diagnostics")]
+        self.calls.store(self.calls.load(Relaxed) + 1, Relaxed);
+    }
+
+    /// The calls on the list since the last time this was asked (`Deref`
+    /// counts every use, `Close` and `Reset` among them); 0 outside
+    /// diagnostics builds.
+    pub(crate) fn take_calls(&self) -> u64 {
+        #[cfg(feature = "diagnostics")]
+        return self.calls.swap(0, Relaxed);
+        #[cfg(not(feature = "diagnostics"))]
+        0
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.
@@ -66,6 +93,7 @@ impl Rec {
             }
             // SAFETY: the caller's.
             unsafe { self.list.ResourceBarrier(barriers) };
+            self.called();
             return;
         }
         let mut held = self.held.lock().unwrap_or_else(|e| e.into_inner());
@@ -74,6 +102,7 @@ impl Rec {
         if barriers.iter().filter_map(named).any(|r| held.0.iter().filter_map(named).any(|h| h == r)) {
             // SAFETY: as in `flush`.
             unsafe { self.list.ResourceBarrier(&held.0) };
+            self.called();
             held.0.clear();
             STATS[1].fetch_add(1, Relaxed);
         }
@@ -94,6 +123,7 @@ impl Rec {
         // SAFETY: the barriers were asked for on this open list, in order;
         // their resources are alive (`Held`).
         unsafe { self.list.ResourceBarrier(&held.0) };
+        self.called();
         held.0.clear();
         STATS[1].fetch_add(1, Relaxed);
     }
@@ -120,6 +150,7 @@ impl std::ops::Deref for Rec {
         if self.any.load(Relaxed) {
             self.flush();
         }
+        self.called();
         &self.list
     }
 }

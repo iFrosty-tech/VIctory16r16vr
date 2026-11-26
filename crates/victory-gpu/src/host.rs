@@ -882,6 +882,139 @@ pub(crate) static ALIVE: [std::sync::atomic::AtomicU64; 8] = [const { std::sync:
 /// makes at its start).
 pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Where a host list is, for the memory line (diagnostics builds,
+/// [`WHERE`]): elsewhere (being recorded, queued, made and not used yet, or
+/// one of the host's own lists); idle in the pool ([`crate::list::recycle`]);
+/// parked on a title or THIN back list, which sent the list it recorded
+/// and holds this one, closed, until the title resets it; in flight; or
+/// buried (run, waiting out [`bury_lag`] before [`land`] resets it).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Where {
+    Elsewhere = 0,
+    Idle = 1,
+    Parked = 2,
+    Flying = 3,
+    Buried = 4,
+}
+
+impl Where {
+    #[cfg(feature = "diagnostics")]
+    fn from(v: u8) -> Where {
+        match v {
+            1 => Where::Idle,
+            2 => Where::Parked,
+            3 => Where::Flying,
+            4 => Where::Buried,
+            _ => Where::Elsewhere,
+        }
+    }
+}
+
+/// Host lists by [`Where`] they are (diagnostics builds); they sum to
+/// [`ALIVE`]`[0]`.
+#[cfg(feature = "diagnostics")]
+pub(crate) static WHERE: [std::sync::atomic::AtomicU64; 5] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// What host lists recorded between two resets, in calls on the list
+/// (diagnostics builds). D3D12 does not say how big a command allocator
+/// is, and an allocator keeps the memory of its largest recording through
+/// its resets, so the calls stand in for it: the sum of each alive list's
+/// most calls in one recording; then, since the last memory line,
+/// recordings ended by a reset, their calls, and the most in one.
+#[cfg(feature = "diagnostics")]
+pub(crate) static CALLS: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Moves one host list from `was` to `now` in `counts` ([`WHERE`]).
+#[cfg(feature = "diagnostics")]
+fn moved(counts: &[std::sync::atomic::AtomicU64; 5], was: Where, now: Where) {
+    if was != now {
+        counts[was as usize].fetch_sub(1, Ordering::Relaxed);
+        counts[now as usize].fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Adds a recording of `calls` to `stats` ([`CALLS`]) and raises `most`,
+/// the list's most calls in one recording, with its share of the sum.
+#[cfg(feature = "diagnostics")]
+fn recorded(
+    stats: &[std::sync::atomic::AtomicU64; 4],
+    most: &std::sync::atomic::AtomicU64,
+    calls: u64,
+) {
+    if calls == 0 {
+        return;
+    }
+    stats[1].fetch_add(1, Ordering::Relaxed);
+    stats[2].fetch_add(calls, Ordering::Relaxed);
+    stats[3].fetch_max(calls, Ordering::Relaxed);
+    let before = most.fetch_max(calls, Ordering::Relaxed);
+    if calls > before {
+        stats[0].fetch_add(calls - before, Ordering::Relaxed);
+    }
+}
+
+/// Takes a host list that is let go out of `counts` ([`WHERE`]) and its
+/// most calls out of `stats` ([`CALLS`]).
+#[cfg(feature = "diagnostics")]
+fn gone(
+    counts: &[std::sync::atomic::AtomicU64; 5],
+    stats: &[std::sync::atomic::AtomicU64; 4],
+    at: Where,
+    most: u64,
+) {
+    counts[at as usize].fetch_sub(1, Ordering::Relaxed);
+    stats[0].fetch_sub(most, Ordering::Relaxed);
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod where_tests {
+    use super::{Where, gone, moved, recorded};
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    fn read<const N: usize>(a: &[AtomicU64; N]) -> [u64; N] {
+        std::array::from_fn(|i| a[i].load(Relaxed))
+    }
+
+    /// A list is counted in one place at a time, and a move to where it
+    /// already is changes nothing.
+    #[test]
+    fn a_list_is_counted_where_it_is() {
+        let counts: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+        counts[Where::Elsewhere as usize].store(2, Relaxed);
+        moved(&counts, Where::Elsewhere, Where::Idle);
+        moved(&counts, Where::Idle, Where::Idle);
+        assert_eq!(read(&counts), [1, 1, 0, 0, 0]);
+        moved(&counts, Where::Elsewhere, Where::Parked);
+        moved(&counts, Where::Idle, Where::Flying);
+        moved(&counts, Where::Flying, Where::Buried);
+        assert_eq!(read(&counts), [0, 0, 1, 0, 1]);
+    }
+
+    /// Each recording adds to the interval's sums; the alive lists' sum of
+    /// their most grows only when a list records more than before, and
+    /// loses a list's most when it is let go.
+    #[test]
+    fn recordings_raise_a_lists_most() {
+        let counts: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+        let stats: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        let (a, b) = (AtomicU64::new(0), AtomicU64::new(0));
+        recorded(&stats, &a, 10);
+        recorded(&stats, &a, 4);
+        assert_eq!(read(&stats), [10, 2, 14, 10]);
+        recorded(&stats, &a, 25);
+        recorded(&stats, &b, 7);
+        recorded(&stats, &b, 0);
+        assert_eq!(read(&stats), [32, 4, 46, 25]);
+        assert_eq!((a.load(Relaxed), b.load(Relaxed)), (25, 7));
+        counts[Where::Buried as usize].store(1, Relaxed);
+        gone(&counts, &stats, Where::Buried, a.load(Relaxed));
+        assert_eq!(read(&stats)[0], 7);
+        assert_eq!(read(&counts), [0; 5]);
+    }
+}
+
 /// The process's private bytes (diagnostics: around the making of lists).
 #[cfg(feature = "diagnostics")]
 fn private_bytes() -> u64 {
@@ -1909,18 +2042,31 @@ fn name_it(object: &impl Interface, text: impl FnOnce() -> String) {
 }
 
 /// One in [`ALIVE`]`[0]` while it lives (a host list), and one in
-/// [`LISTS`]`[3]` until it is first reset.
+/// [`LISTS`]`[3]` until it is first reset; in diagnostics builds, one in
+/// [`WHERE`] where it is, and its most calls in [`CALLS`]`[0]`.
 struct Counted {
     /// Not reset since it was made.
     fresh: std::sync::atomic::AtomicBool,
+    /// Where the list is ([`Where`]).
+    #[cfg(feature = "diagnostics")]
+    at: std::sync::atomic::AtomicU8,
+    /// The most calls the list recorded between two resets.
+    #[cfg(feature = "diagnostics")]
+    most: std::sync::atomic::AtomicU64,
 }
 
 impl Counted {
     fn new() -> Counted {
         ALIVE[0].fetch_add(1, Ordering::Relaxed);
         LISTS[3].fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        WHERE[Where::Elsewhere as usize].fetch_add(1, Ordering::Relaxed);
         Counted {
             fresh: std::sync::atomic::AtomicBool::new(true),
+            #[cfg(feature = "diagnostics")]
+            at: std::sync::atomic::AtomicU8::new(Where::Elsewhere as u8),
+            #[cfg(feature = "diagnostics")]
+            most: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -1930,12 +2076,43 @@ impl Counted {
             LISTS[3].fetch_sub(1, Ordering::Relaxed);
         }
     }
+
+    /// The list is now at `now`; returns where it was (always elsewhere
+    /// outside diagnostics builds, which do not keep it).
+    fn is(&self, now: Where) -> Where {
+        #[cfg(feature = "diagnostics")]
+        {
+            let was = Where::from(self.at.swap(now as u8, Ordering::Relaxed));
+            moved(&WHERE, was, now);
+            was
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            let _ = now;
+            Where::Elsewhere
+        }
+    }
+
+    /// The list recorded `calls` since its last reset.
+    fn recorded(&self, calls: u64) {
+        #[cfg(feature = "diagnostics")]
+        recorded(&CALLS, &self.most, calls);
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = calls;
+    }
 }
 
 impl Drop for Counted {
     fn drop(&mut self) {
         ALIVE[0].fetch_sub(1, Ordering::Relaxed);
         self.used();
+        #[cfg(feature = "diagnostics")]
+        gone(
+            &WHERE,
+            &CALLS,
+            Where::from(self.at.load(Ordering::Relaxed)),
+            self.most.load(Ordering::Relaxed),
+        );
     }
 }
 
@@ -3382,6 +3559,15 @@ pub(crate) fn settle_for_present() {
 }
 pub(crate) fn settle_for_fence() {
     settle_now(WHY_FENCE);
+}
+
+/// Every host list in `lists` is now at `now` ([`Where`], the memory line).
+fn lists_are(lists: &[crate::list::Detached], now: Where) {
+    if cfg!(feature = "diagnostics") {
+        for list in lists {
+            list.host().is(now);
+        }
+    }
 }
 
 /// Resets the host lists of settled flights and keeps them for reuse, as
@@ -5114,6 +5300,7 @@ impl Host {
                     if let Some(own) = flight.own {
                         own.landed();
                     }
+                    lists_are(&flight.lists, Where::Buried);
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
@@ -5376,6 +5563,7 @@ impl Host {
             );
             *flying += order.len();
             *target = *submitted;
+            lists_are(&lists, Where::Flying);
             items.push(Late::Run(Flight {
                 number: sent.number,
                 fence: *target,
@@ -5581,6 +5769,7 @@ impl Host {
                         if let Some(card) = flight.card {
                             self.card_done(card);
                         }
+                        lists_are(&flight.lists, Where::Buried);
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
@@ -6529,6 +6718,12 @@ impl HostList {
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
         self._alive.used();
+        // What it recorded since its last reset, unless it was parked:
+        // closed empty when its title list was sent.
+        let calls = self.list.take_calls();
+        if self._alive.is(Where::Elsewhere) != Where::Parked {
+            self._alive.recorded(calls);
+        }
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -6556,8 +6751,15 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
+        // (The reset itself is no call of the next recording.)
+        let _ = self.list.take_calls();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// The list is now at `now` ([`Where`], the memory line).
+    pub(crate) fn is(&self, now: Where) {
+        self._alive.is(now);
     }
 
     /// Something changed in this list that bringing a draw's textures and
