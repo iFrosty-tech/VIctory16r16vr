@@ -1088,7 +1088,15 @@ pub(crate) fn made_host() -> Option<&'static Host> {
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
     HOST.get_or_init(|| match create() {
-        Ok(host) => Some(host),
+        Ok(host) => {
+            // Side by side at the start: whether the CPU can map the card's
+            // memory (what `VICTORY_WINDOWS_BAR_MB` needs to keep windows of
+            // title memory off the PC's RAM), and the budget of the PC's
+            // memory shared with the card.
+            host.mapped_card_memory();
+            host.log_video_memory("when the device is made");
+            Some(host)
+        }
         Err(e) => {
             tracing::warn!(error = %e, "no host D3D12 device; command lists will not run");
             None
@@ -10025,7 +10033,8 @@ impl Host {
 
     /// Whether buffers can lie in the card's memory and be mapped by the CPU
     /// (`D3D12_HEAP_TYPE_GPU_UPLOAD`: a resizable BAR, and a system and driver
-    /// that offer it); logged once.
+    /// that offer it); asked and logged once, when the device is made
+    /// ([`host`]).
     pub(crate) fn mapped_card_memory(&self) -> bool {
         static THERE: OnceLock<bool> = OnceLock::new();
         *THERE.get_or_init(|| {

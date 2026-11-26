@@ -77,6 +77,7 @@ the highest value seen for the process figures.
 | Line starts with | What it tells |
 | --- | --- |
 | `host RAM budgets: ` | Once, at first use, early in the run: whether the budgets of a smaller PC apply (`limited`), and the PC's RAM. |
+| `card memory the CPU maps` | Once, when the device is made, right before the `video memory as the system counts it, when the device is made` line (the PC's memory shared with the card: its budget): whether the CPU can map the card's memory (a resizable BAR, with a system and driver that offer it), which `VICTORY_WINDOWS_BAR_MB` and `VICTORY_SEND_BAR=1` need. |
 | `memory: ` | Private bytes, how much of it is in physical memory (the working set), and what the PC has free and left to commit. |
 | `video memory as the system counts it, with the memory line` | The card's own memory and *the PC's shared with the card*: its budget and how much is in use. On a 16 GB PC this budget is about half the RAM. |
 | `memory map (` | Committed bytes by kind and how much of each is in physical memory. |
