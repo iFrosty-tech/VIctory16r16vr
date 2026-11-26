@@ -257,6 +257,12 @@ pub fn fingerprint() -> String {
     h.finalize().to_hex()[..16].to_owned()
 }
 
+/// Whether the budgets of a smaller PC apply (`residency::limited_host_ram`,
+/// logged once): `victory warm` then starts fewer processes at once.
+pub fn limited_host_ram() -> bool {
+    crate::residency::limited_host_ram()
+}
+
 /// The translations of earlier runs are in `dir` (the pipeline library is
 /// not used: what is made here is the driver's to keep).
 pub fn use_translations(dir: PathBuf) {

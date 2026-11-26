@@ -40,7 +40,9 @@ staged (`crates/victory-gpu/src/pool.rs`). Idle buffers that snapshot what
 shaders will write are kept for reuse up to 256 MiB in all instead of 512 MiB;
 the largest always stays (`crates/victory-gpu/src/shadow.rs`, `give_back`). The
 bury lag stays 64 and the spare scratch 1 GiB: both guard against device
-losses.
+losses. Outside a run, `victory warm` starts at most 4 processes at once
+instead of two thirds of the logical cores; `--jobs` still sets any number
+(`apps/victory/src/warm.rs`).
 `VICTORY_RESIDENCY_LIMITED=0` keeps the budgets of a larger PC: use it for the
 other run of an A/B. With `VICTORY_RESIDENCY=1` the rule is the one it had:
 32 GiB or less, or `VICTORY_RESIDENCY_LIMITED=1`, with a bury lag of 16 and

@@ -21,6 +21,12 @@ const LONGEST: Duration = Duration::from_secs(180);
 /// As the runs count one that takes long.
 const SLOW_MS: f64 = 1000.0;
 
+/// The most processes at once by default where little RAM limits the budgets
+/// (`known::limited_host_ram`), instead of two thirds of the logical cores (10
+/// of 16): each holds a device, the translations it reads and the driver's
+/// compiler.
+const LITTLE_RAM_JOBS: usize = 4;
+
 fn folder() -> Result<PathBuf> {
     let cfg = victory_core::Config::load()?;
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
@@ -60,7 +66,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     all.sort_by_key(|&n| (!early.contains(keys[n].as_str()), &keys[n]));
     all.truncate(limit.unwrap_or(usize::MAX));
     let cores = std::thread::available_parallelism().map_or(4, |n| n.get());
-    let jobs = jobs.unwrap_or(cores * 2 / 3).max(1);
+    let jobs = jobs_for(jobs, cores, known::limited_host_ram);
     println!(
         "{} pipelines known, {} made before ({fingerprint}), {} bad; {} to make, {jobs} processes",
         keys.len(),
@@ -111,6 +117,22 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         times.iter().sum::<f64>() / 1e3
     );
     Ok(())
+}
+
+/// Processes at once: `--jobs` (`asked`) as it is; else two thirds of the
+/// logical cores, and at most [`LITTLE_RAM_JOBS`] where little RAM limits the
+/// budgets (`limited`, asked only then). At least 1.
+fn jobs_for(asked: Option<usize>, cores: usize, limited: impl FnOnce() -> bool) -> usize {
+    asked
+        .unwrap_or_else(|| {
+            let jobs = cores * 2 / 3;
+            if limited() {
+                jobs.min(LITTLE_RAM_JOBS)
+            } else {
+                jobs
+            }
+        })
+        .max(1)
 }
 
 fn run_batches(
@@ -345,5 +367,23 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{error:#}").contains("worker unavailable"));
+    }
+
+    #[test]
+    fn little_ram_warms_with_at_most_4_processes() {
+        assert_eq!(jobs_for(None, 16, || true), 4);
+        assert_eq!(jobs_for(None, 8, || true), 4);
+        assert_eq!(jobs_for(None, 4, || true), 2);
+        assert_eq!(jobs_for(None, 1, || true), 1);
+    }
+
+    #[test]
+    fn enough_ram_and_jobs_keep_their_process_counts() {
+        assert_eq!(jobs_for(None, 16, || false), 10);
+        assert_eq!(jobs_for(None, 1, || false), 1);
+        // `--jobs` is taken as it is (at least 1), and the RAM is not asked.
+        let not_asked = || -> bool { panic!("the RAM was asked") };
+        assert_eq!(jobs_for(Some(12), 16, not_asked), 12);
+        assert_eq!(jobs_for(Some(0), 16, not_asked), 1);
     }
 }
