@@ -1,0 +1,109 @@
+# Measuring memory
+
+How to measure what a run holds in memory, and how to compare two runs. Every
+change that aims to lower the RAM a run needs is measured this way, on a real
+run: unit tests pin the logic, not the bytes saved.
+
+## Build and switches
+
+The memory lines exist only in a diagnostics build:
+
+```powershell
+cargo build --locked --profile diag -p victory --features diagnostics
+```
+
+| Switch | What it does |
+| --- | --- |
+| `VICTORY_MEMORY_MAP=<n>` | Walks the address space every `n` memory lines (one line each 5 s). Unset: 60, about every 5 minutes. `0` leaves the walk out. |
+| `VICTORY_MEMORY_CATEGORIES=1` | Adds the one-line summary by category. Off by default. |
+
+The walk takes about a second and holds the process's memory calls meanwhile,
+so it costs frame time. Use two kinds of run:
+
+- **Attribution run:** `VICTORY_MEMORY_MAP=12` (a walk a minute) and
+  `VICTORY_MEMORY_CATEGORIES=1`. Read where the memory is; ignore frame time.
+- **Frame-time run:** both switches unset. Read frame time and the memory line.
+
+## Running
+
+The log goes to standard error (`crates/victory-core/src/logging.rs`). Keep it
+in a file named after the build and the switches:
+
+```powershell
+scripts\play.ps1 -Exe <exe> -More @{VICTORY_MEMORY_MAP='12'; VICTORY_MEMORY_CATEGORIES='1'} 2> <run>.log
+```
+
+Keep the scene the same from run to run:
+
+1. Load the same save.
+2. Stand still in the same place for 2 minutes.
+3. Walk the same route, then stay in gameplay until 30 minutes have passed.
+
+Scenes still differ a little from run to run: read differences under about 5 %
+as nothing (`docs/findings.md`).
+
+Keep the PC the same too: same pagefile, other programs closed.
+
+## What to read
+
+Search the log for these lines. Take the last of each before the run ends, and
+the highest value seen for the process figures.
+
+| Line starts with | What it tells |
+| --- | --- |
+| `memory: ` | Private bytes, how much of it is in physical memory (the working set), and what the PC has free and left to commit. |
+| `video memory as the system counts it, with the memory line` | The card's own memory and *the PC's shared with the card*: its budget and how much is in use. On a 16 GB PC this budget is about half the RAM. |
+| `memory map (` | Committed bytes by kind and how much of each is in physical memory. |
+| `memory map, other private allocations by size` | The rest, grouped by allocation size: the sizes name their owners. |
+| `memory, what holds it: ` | Host lists, their scratch chunks and upload buffers, windows of title memory, our own allocations. |
+| `memory, host lists: ` | Host lists by where they are, and the calls they record (see below). |
+| `memory by category` | The summary by category (approximate and overlapping, not a sum). |
+| `… fps, … ms/frame` | Frame time over the last interval. |
+| `device-removed data` | A lost device. |
+
+A commit-limit failure is Windows error 1455 in `crashes.log` (under the data
+folder, `%LOCALAPPDATA%\victory\data` by default).
+
+### Memory map kinds
+
+The map tells the title's memory from ours by address: the title's heaps and
+page views lie below 1 TiB, everything we allocate lies above. Write-combined
+regions are classified before any size test, so list scratch chunks and other
+upload buffers (4 MiB, write-combined) are not counted as windows of title
+memory (4 MiB, write-back).
+
+### Host lists
+
+Each host list is a D3D12 command list with its own allocator. An allocator
+keeps the memory of its largest recording through its resets, and D3D12 does
+not say how big an allocator is. The `memory, host lists:` line shows:
+
+- **Where the lists are**, and the counts add up to the lists alive:
+  - *idle in the pool*: kept for reuse, at most 512 lists or 256 MiB of
+    scratch (`crates/victory-gpu/src/list.rs`, `IDLE_MOST`);
+  - *parked on title lists*: a title or THIN back list sent the list it
+    recorded and holds this one, closed and empty, until the title resets it;
+  - *in flight*: sent, waiting for the card;
+  - *buried*: run, waiting out the bury lag before it is reset and reused;
+  - *elsewhere*: being recorded, queued, made and not used yet, or one of the
+    host's own lists.
+- **Calls recorded between two resets**, which stand in for allocator size:
+  - the sum of each alive list's largest recording (a level);
+  - since the last line: the recordings, their calls, and the largest one.
+
+  Every call on the list counts, `Close` among them, so read the figures as
+  approximate. A parked list's empty recording is not counted.
+
+## Comparing two runs
+
+1. Change one thing: one switch, or one commit on top of the same base.
+2. Make the same kind of run with the same scene for both.
+3. Write down, for each run:
+   - build commit and switches;
+   - private bytes and working set (last and highest);
+   - shared-with-the-card budget and in use;
+   - the memory map kinds and the category line (attribution runs);
+   - median `ms/frame` over the gameplay part (frame-time runs);
+   - device losses and 1455 failures.
+4. Add both rows to the feature document's log. A change counts only when the
+   difference is larger than the noise above.
