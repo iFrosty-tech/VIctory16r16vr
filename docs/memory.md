@@ -28,8 +28,12 @@ so it costs frame time. Use two kinds of run:
 
 With 20 GiB of RAM or less, a run uses the budgets of a smaller PC on its own
 (`crates/victory-gpu/src/residency.rs`, `limited_host_ram`): textures are
-staged and sent ahead in smaller amounts, and system-RAM caches are not kept
-for five minutes when 12 GiB or more is free (rare on such a PC). The bury lag
+staged and sent ahead in smaller amounts, system-RAM caches are not kept for
+five minutes when 12 GiB or more is free (rare on such a PC), and less memory
+is kept for the bytes submissions send: 256 MiB instead of 768 MiB, in buffers
+of at least 2 MiB instead of 8 MiB (`crates/victory-gpu/src/host/send.rs`;
+with `VICTORY_SEND_BAR=1` that memory is the card's, and stays 256 MiB in
+buffers of at least 8 MiB). The bury lag
 stays 64 and the spare scratch 1 GiB: both guard against device losses.
 `VICTORY_RESIDENCY_LIMITED=0` keeps the budgets of a larger PC: use it for the
 other run of an A/B. With `VICTORY_RESIDENCY=1` the rule is the one it had:

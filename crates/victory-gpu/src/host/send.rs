@@ -120,7 +120,32 @@ static SPARE: Mutex<Vec<Memory>> = Mutex::new(Vec::new());
 
 /// At most this much is kept (of the card's memory, with [`on_card`]).
 fn kept() -> u64 {
-    if on_card() { 256 << 20 } else { 768 << 20 }
+    kept_for(on_card(), crate::residency::limited_host_ram())
+}
+
+/// 256 MiB of the card's memory; of RAM 768 MiB, and 256 MiB where little RAM
+/// limits the budgets (`residency::limited_host_ram`). What is let go is made
+/// anew when needed: memory given back is kept because making it again took
+/// 3 % of the submitting thread in the opening (52e0c03).
+fn kept_for(on_card: bool, limited: bool) -> u64 {
+    if on_card || limited {
+        256 << 20
+    } else {
+        768 << 20
+    }
+}
+
+/// The size memory for `size` bytes is made with: by doubles, so that the
+/// next of about this size finds it (what submissions send differs from frame
+/// to frame), and at least 8 MiB; of RAM at least 2 MiB where little RAM
+/// limits the budgets, so that small submissions do not hold 8 MiB each.
+fn size_for(size: u64, on_card: bool, limited: bool) -> u64 {
+    let least = if limited && !on_card {
+        2 << 20
+    } else {
+        8 << 20
+    };
+    size.max(least).next_power_of_two()
 }
 
 /// Whether the memory lies in the card's memory, written by the CPU through
@@ -143,9 +168,7 @@ fn memory(host: &Host, size: u64) -> Option<Memory> {
             return Some(spare.swap_remove(i));
         }
     }
-    // By doubles, so that the next of about this size finds it: what
-    // submissions send differs from frame to frame.
-    let size = size.max(8 << 20).next_power_of_two();
+    let size = size_for(size, on_card(), crate::residency::limited_host_ram());
     let mapped = if on_card() { host.mapped_card_buffer(size, false) } else { None };
     let (buffer, data) = match mapped {
         Some(made) => made,
@@ -335,5 +358,36 @@ impl Own {
     /// The memory, to be kept until the submission has run.
     pub(super) fn memory(self) -> Memory {
         self.memory
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{kept_for, size_for};
+
+    const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn little_ram_keeps_256_mib_of_send_memory() {
+        assert_eq!(kept_for(false, true), 256 * MIB);
+    }
+
+    #[test]
+    fn little_ram_makes_send_memory_from_2_mib() {
+        assert_eq!(size_for(1, false, true), 2 * MIB);
+        assert_eq!(size_for(3 * MIB, false, true), 4 * MIB);
+        assert_eq!(size_for(9 * MIB, false, true), 16 * MIB);
+    }
+
+    #[test]
+    fn enough_ram_and_the_card_keep_their_send_memory_sizes() {
+        assert_eq!(kept_for(false, false), 768 * MIB);
+        assert_eq!(kept_for(true, false), 256 * MIB);
+        assert_eq!(kept_for(true, true), 256 * MIB);
+        assert_eq!(size_for(1, false, false), 8 * MIB);
+        assert_eq!(size_for(3 * MIB, false, false), 8 * MIB);
+        assert_eq!(size_for(9 * MIB, false, false), 16 * MIB);
+        assert_eq!(size_for(3 * MIB, true, false), 8 * MIB);
+        assert_eq!(size_for(3 * MIB, true, true), 8 * MIB);
     }
 }
