@@ -1297,25 +1297,80 @@ fn snapshots_kept() -> usize {
 }
 
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
-/// the largest, and of those the largest one and the next ones up to `KEPT`
-/// bytes in all.
+/// the largest, and of those the largest one and the next ones up to
+/// [`snapshot_bytes_kept`] in all.
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    let limited = crate::residency::limited_host_ram();
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
-    let (mut kept, mut total) = (0, 0usize);
-    for v in pool.iter().take(snapshots_kept()) {
-        total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
-            break;
-        }
-        kept += 1;
-    }
+    let kept = snapshots_to_keep(pool.iter().map(Vec::capacity), snapshots_kept(), limited);
     // (Given back to the kernel without the lock: milliseconds.)
     let gone = pool.split_off(kept);
     drop(pool);
     drop(gone);
+}
+
+/// Bytes of snapshot buffers kept in all: 512 MiB, and 256 MiB where little
+/// RAM limits the budgets (`residency::limited_host_ram`): the world's heap
+/// (174 MB) and some 80 MB of smaller ones. Those past it are made anew, with
+/// their page faults.
+fn snapshot_bytes_kept(limited: bool) -> usize {
+    if limited { 256 << 20 } else { 512 << 20 }
+}
+
+/// How many of the pool's buffers, of `capacities` largest first, are kept:
+/// at most `most`, the largest one, and the next ones up to
+/// [`snapshot_bytes_kept`] in all.
+fn snapshots_to_keep(
+    capacities: impl IntoIterator<Item = usize>,
+    most: usize,
+    limited: bool,
+) -> usize {
+    let bytes = snapshot_bytes_kept(limited);
+    let (mut kept, mut total) = (0, 0usize);
+    for capacity in capacities.into_iter().take(most) {
+        total = total.saturating_add(capacity);
+        if kept > 0 && total > bytes {
+            break;
+        }
+        kept += 1;
+    }
+    kept
+}
+
+#[cfg(test)]
+mod snapshot_pool_tests {
+    use super::snapshots_to_keep;
+
+    const MIB: usize = 1 << 20;
+    /// The world's heap and smaller copies, largest first.
+    const IDLE: [usize; 7] = [
+        174 * MIB,
+        64 * MIB,
+        32 * MIB,
+        16 * MIB,
+        16 * MIB,
+        16 * MIB,
+        16 * MIB,
+    ];
+
+    #[test]
+    fn little_ram_keeps_snapshot_buffers_up_to_256_mib() {
+        assert_eq!(snapshots_to_keep(IDLE, 1024, true), 2);
+    }
+
+    #[test]
+    fn enough_ram_keeps_snapshot_buffers_up_to_512_mib() {
+        assert_eq!(snapshots_to_keep(IDLE, 1024, false), 7);
+        assert_eq!(snapshots_to_keep(IDLE, 3, false), 3);
+        assert_eq!(snapshots_to_keep([600 * MIB, MIB], 1024, false), 1);
+        assert_eq!(
+            snapshots_to_keep([600 * MIB, MIB], 1024, true),
+            1,
+            "the largest stays"
+        );
+    }
 }
 
 const NOT_WATCHED: u8 = 2;

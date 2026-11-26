@@ -36,8 +36,11 @@ with `VICTORY_SEND_BAR=1` that memory is the card's, and stays 256 MiB in
 buffers of at least 8 MiB). Of the 64 MiB blocks textures are staged in, at
 most 2 empty ones are kept instead of up to 8, and those past that go at the
 next once-a-second check (not with `VICTORY_SWEEP=0`), not at the next texture
-staged (`crates/victory-gpu/src/pool.rs`). The bury lag
-stays 64 and the spare scratch 1 GiB: both guard against device losses.
+staged (`crates/victory-gpu/src/pool.rs`). Idle buffers that snapshot what
+shaders will write are kept for reuse up to 256 MiB in all instead of 512 MiB;
+the largest always stays (`crates/victory-gpu/src/shadow.rs`, `give_back`). The
+bury lag stays 64 and the spare scratch 1 GiB: both guard against device
+losses.
 `VICTORY_RESIDENCY_LIMITED=0` keeps the budgets of a larger PC: use it for the
 other run of an A/B. With `VICTORY_RESIDENCY=1` the rule is the one it had:
 32 GiB or less, or `VICTORY_RESIDENCY_LIMITED=1`, with a bury lag of 16 and
