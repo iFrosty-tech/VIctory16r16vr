@@ -640,6 +640,77 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
     stands.clear();
 }
 
+/// The memory map's kind ([`log_memory_map`], an index into its `KINDS`) of
+/// a committed region whose allocation starts at `base` and spans `whole`
+/// bytes (reserved parts included), of type `ty` (`MEM_IMAGE`, `MEM_MAPPED`
+/// or `MEM_PRIVATE`) and protection `protect`.
+fn region_kind(base: usize, whole: usize, ty: u32, protect: u32) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_IMAGE, MEM_MAPPED, PAGE_WRITECOMBINE};
+    /// Console addresses lie below this.
+    const HOST: usize = 1 << 40;
+    let console = base < HOST;
+    if ty == MEM_IMAGE {
+        9
+    } else if ty == MEM_MAPPED {
+        match (console, whole >= 1 << 30) {
+            (false, _) => 8,
+            (true, true) => 2,
+            (true, false) => 1,
+        }
+    } else if console {
+        0
+    } else if protect & PAGE_WRITECOMBINE != 0 {
+        // Before the sizes: list scratch chunks and other upload buffers
+        // are 4 MiB like the windows of title memory.
+        5
+    } else if whole == 0xfd_0000 {
+        3
+    } else if whole == 4 << 20 {
+        4
+    } else if whole >= 1 << 20 {
+        6
+    } else {
+        7
+    }
+}
+
+#[cfg(test)]
+mod map_tests {
+    use super::region_kind;
+    use windows_sys::Win32::System::Memory::{
+        MEM_IMAGE, MEM_MAPPED, MEM_PRIVATE, PAGE_READWRITE, PAGE_WRITECOMBINE,
+    };
+
+    /// A host address (above 1 TiB) and a console one.
+    const HOST: usize = 0x200_0000_0000;
+    const CONSOLE: usize = 0xd_0000_0000;
+    /// Write-back and write-combined protections.
+    const WB: u32 = PAGE_READWRITE;
+    const WC: u32 = PAGE_READWRITE | PAGE_WRITECOMBINE;
+
+    /// List scratch chunks and other upload buffers are 4 MiB like the
+    /// windows of title memory, but mapped write-combined: they count as
+    /// write-combined, not as windows.
+    #[test]
+    fn a_write_combined_4_mib_allocation_is_not_a_window() {
+        assert_eq!(region_kind(HOST, 4 << 20, MEM_PRIVATE, WC), 5);
+        assert_eq!(region_kind(HOST, 4 << 20, MEM_PRIVATE, WB), 4);
+    }
+
+    #[test]
+    fn every_other_kind_keeps_its_test() {
+        assert_eq!(region_kind(HOST, 4 << 20, MEM_IMAGE, WB), 9);
+        assert_eq!(region_kind(HOST, 1 << 30, MEM_MAPPED, WB), 8);
+        assert_eq!(region_kind(CONSOLE, 1 << 30, MEM_MAPPED, WB), 2);
+        assert_eq!(region_kind(CONSOLE, 64 << 10, MEM_MAPPED, WB), 1);
+        assert_eq!(region_kind(CONSOLE, 4 << 20, MEM_PRIVATE, WC), 0);
+        assert_eq!(region_kind(HOST, 0xfd_0000, MEM_PRIVATE, WB), 3);
+        assert_eq!(region_kind(HOST, 8 << 20, MEM_PRIVATE, WC), 5);
+        assert_eq!(region_kind(HOST, 8 << 20, MEM_PRIVATE, WB), 6);
+        assert_eq!(region_kind(HOST, 64 << 10, MEM_PRIVATE, WB), 7);
+    }
+}
+
 /// Logs what the process has committed by kind, from a walk of its address
 /// space, and how much of each kind is in physical memory (one page in
 /// sixteen is asked about). The kinds tell the title's own memory from
@@ -656,23 +727,20 @@ fn in_memory(asked: &mut Vec<[usize; 2]>, stands: &mut Vec<(usize, u64)>, presen
 /// sixth memory line only.
 fn log_memory_map() {
     use windows_sys::Win32::System::Memory::{
-        MEM_COMMIT, MEM_FREE, MEM_IMAGE, MEM_MAPPED, MEMORY_BASIC_INFORMATION, PAGE_WRITECOMBINE,
-        VirtualQuery,
+        MEM_COMMIT, MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     const KINDS: [&str; 10] = [
         "the title's heaps (private, console addresses)",
         "views of the title's pages (mapped, console addresses)",
         "the title's page pool (mapped, 1 GB and more)",
         "process heap segments (private, 15.8 MB each)",
-        "windows of title memory and other 4 MiB allocations",
-        "write-combined (buffers shared with the card)",
+        "windows of title memory and other 4 MiB allocations (write-back)",
+        "write-combined (upload buffers: list scratch chunks and others)",
         "other private allocations of 1 MB and more",
         "other private allocations under 1 MB",
         "files and other mappings at host addresses",
         "programs and libraries",
     ];
-    /// Console addresses lie below this.
-    const HOST: usize = 1 << 40;
     /// One page asked about stands for this much.
     const STEP: usize = 64 << 10;
     let started = std::time::Instant::now();
@@ -708,31 +776,8 @@ fn log_memory_map() {
     for r in &regions {
         *whole.entry(r.0).or_default() += r.2;
     }
-    let kind = |r: &Region| -> usize {
-        let size = whole.get(&r.0).copied().unwrap_or(0);
-        let console = r.0 < HOST;
-        if r.4 == MEM_IMAGE {
-            9
-        } else if r.4 == MEM_MAPPED {
-            match (console, size >= 1 << 30) {
-                (false, _) => 8,
-                (true, true) => 2,
-                (true, false) => 1,
-            }
-        } else if console {
-            0
-        } else if size == 0xfd_0000 {
-            3
-        } else if size == 4 << 20 {
-            4
-        } else if r.5 & PAGE_WRITECOMBINE != 0 {
-            5
-        } else if size >= 1 << 20 {
-            6
-        } else {
-            7
-        }
-    };
+    let kind =
+        |r: &Region| -> usize { region_kind(r.0, whole.get(&r.0).copied().unwrap_or(0), r.4, r.5) };
     let mut committed = [0u64; 10];
     let mut present = [0u64; 10];
     let mut asked: Vec<[usize; 2]> = Vec::with_capacity(4096);
