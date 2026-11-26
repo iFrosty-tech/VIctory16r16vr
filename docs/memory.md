@@ -83,6 +83,12 @@ in a file named after the build and the switches:
 scripts\play.ps1 -Exe <exe> -More @{VICTORY_MEMORY_MAP='12'; VICTORY_MEMORY_CATEGORIES='1'} 2> <run>.log
 ```
 
+On a PC with 16 GB of RAM, play with `-LowRam`: the release build, without
+device-removed data (`VICTORY_D3D12_DRED`). To measure there, add
+`-Build diag`: the memory lines stay, and device-removed data stays off, so
+the book of what owns the card's memory and the breadcrumbs it keeps in a
+diagnostics build are not counted in. `-More` can still set it.
+
 Keep the scene the same from run to run:
 
 1. Load the same save.

@@ -67,6 +67,9 @@ scripts\play.ps1 -Exe <path of your copy's executable>
 
 `scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
 something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+On a PC with 16 GB of RAM, add `-LowRam`: the release build
+(`cargo build --locked --release -p victory`) without device-removed data
+([docs/memory.md](docs/memory.md)).
 
 On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
 high-performance adapter with Shader Model 6.6. The runtime logs its adapter
