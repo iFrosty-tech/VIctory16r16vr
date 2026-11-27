@@ -4243,7 +4243,7 @@ mod place;
 pub(crate) mod rec;
 mod send;
 mod upq;
-pub(crate) use send::{goes_as_words, words_under};
+pub(crate) use send::{goes_as_words, own as sends_own, words_under};
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -4732,6 +4732,14 @@ impl Host {
         })
     }
 
+    /// Whether what goes up to a copy in the card's memory can be read from
+    /// title memory itself, into the submission's own memory ([`send::own`]
+    /// and the pass that stores its words): what a window with no RAM side
+    /// needs (`crate::shadow`, `window_card_only`).
+    pub(crate) fn sends_from_title(&self) -> bool {
+        send::own() && send::ready(self)
+    }
+
     fn make_card_work(&self) -> windows::core::Result<CardWork> {
         use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
         use windows::Win32::Graphics::Direct3D::ID3DBlob;
@@ -4852,6 +4860,32 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
+        // A window with no RAM side (`Shadow::card_only`) goes up only
+        // through `own`, out of title memory: it is never made without
+        // `send::own`, so this is the PC out of memory for `own`. Its ranges
+        // wait for the next submission (this one's shaders read what its
+        // card side held), and nothing reads a CPU's side it has not.
+        if own.is_none()
+            && dirty
+                .iter()
+                .any(|(shadow, ranges)| shadow.card_only() && !ranges.is_empty())
+        {
+            static SAID: AtomicU32 = AtomicU32::new(0);
+            if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
+                tracing::warn!(
+                    "no memory for a submission's sends: changes of windows on the card alone wait for the next one"
+                );
+            }
+            dirty.retain(|(shadow, ranges)| {
+                if !shadow.card_only() {
+                    return true;
+                }
+                for &(a, b) in ranges {
+                    shadow.resend(a, b);
+                }
+                false
+            });
+        }
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -4891,7 +4925,7 @@ impl Host {
                         let sides: Vec<_> = dirty.iter().map(|(shadow, _)| shadow.card_sides()).collect();
                         let mut ranges: Vec<upq::Range<'_>> = Vec::new();
                         for ((shadow, rs), side) in dirty.iter().zip(&sides) {
-                            if let Some((staging, _, _)) = side {
+                            if let Some((Some(staging), _, _)) = side {
                                 ranges.extend(rs.iter().map(|&(a, b)| (&shadow.buffer, a as u64, *staging, (b - a) as u64)));
                             }
                         }
@@ -4904,7 +4938,9 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() && up.is_none() {
+                        // (A window with no RAM side has no staging, and
+                        // goes up only through `own`: see above.)
+                        if let Some(staging) = staging.filter(|_| own.is_none() && up.is_none()) {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }

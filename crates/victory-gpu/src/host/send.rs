@@ -18,13 +18,23 @@
 //! card copies them from there. Runs of a few words, which a refresh that
 //! sends only what changed makes many of, go as pairs of offset and value,
 //! stored by one dispatch per copy; the others as a copy each.
+//!
+//! A window of title memory with no RAM side (`crate::shadow`,
+//! `window_card_only`) has no CPU side to take its bytes from: they are read
+//! out of title memory into the same memory, where a page that is not there
+//! reads as zeros.
 
 use super::*;
 use crate::shadow::Shadow;
 
-pub(super) fn own() -> bool {
+pub(crate) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
+}
+
+/// Whether the pass that stores the words a submission sends could be made.
+pub(super) fn ready(host: &Host) -> bool {
+    pass(host).is_some()
 }
 
 /// Runs up to this many bytes go as pairs.
@@ -214,7 +224,9 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
-/// Takes what `dirty` sends up out of the CPU sides.
+/// Takes what `dirty` sends up out of the CPU sides, and out of title memory
+/// for windows with no RAM side (`crate::shadow`, `window_card_only`), which
+/// go up only this way: `None` leaves their ranges unsent.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
@@ -238,42 +250,78 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    // Out of title memory: of windows with no RAM side.
+    let mut titled: Vec<(usize, usize, usize)> = Vec::new();
+    let mut work: Vec<(usize, &[(usize, usize)], usize, bool)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let from = shadow.card_data() as usize;
-        moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n)));
+        // A window with no RAM side (`Shadow::card_data` null) sends title
+        // memory itself, from the window's start on: read now, after this
+        // submission's refreshes, so as new as they would have taken it or
+        // newer (what the title writes later is noted and goes up again).
+        let side = shadow.card_data() as usize;
+        let (from, title) = if side == 0 {
+            (shadow.span().0 as usize, true)
+        } else {
+            (side, false)
+        };
+        let runs = copy
+            .runs
+            .iter()
+            .map(|&(a, to, n)| (from + a, memory.data + to as usize, n));
+        if title {
+            titled.extend(runs);
+        } else {
+            moves.extend(runs);
+        }
         // (80,000 runs of some words a frame: in pieces of work.)
         let mut to = memory.data + copy.pairs.0 as usize;
         for ranges in ranges.chunks(RUNS_AT_A_TIME) {
             let words: usize = ranges.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
             if words > 0 {
-                work.push((from, ranges, to));
+                work.push((from, ranges, to, title));
                 to += words * 8;
             }
         }
     }
     let one = |i: usize| {
-        let (from, ranges, to) = work[i];
+        let (from, ranges, to, title) = work[i];
         let mut to = to as *mut [u32; 2];
+        let mut read = [0u32; SHORT / 4];
         for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
+            let words = if title {
+                // (Pages that are not there read as zeros.)
+                copy_mapped(
+                    read.as_mut_ptr().cast(),
+                    (from + a) as *const u8,
+                    b - a,
+                    false,
+                );
+                read.as_ptr()
+            } else {
+                (from + a) as *const u32
+            };
+            for k in 0..(b - a) / 4 {
+                // SAFETY: inside `read`, which holds a short run, or inside
+                // the copy's mapping (its CPU side, which the thread that
+                // asked, and waits, alone writes in these ranges); and inside
+                // the memory, which has room for every pair, a piece of
+                // work's behind the last one's.
                 unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
+                    to.write([(a + k * 4) as u32, words.add(k).read_unaligned()]);
                     to = to.add(1);
                 }
             }
         }
     };
     crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+    STATS[0].fetch_add(
+        moves.iter().chain(&titled).map(|m| m.2 as u64).sum(),
+        Ordering::Relaxed,
+    );
+    STATS[1].fetch_add((moves.len() + titled.len()) as u64, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
     crate::shadow::copy_all(moves);
+    crate::shadow::copy_all_mapped(titled);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies, used: at })
 }
@@ -389,5 +437,324 @@ mod tests {
         assert_eq!(size_for(9 * MIB, false, false), 16 * MIB);
         assert_eq!(size_for(3 * MIB, true, false), 8 * MIB);
         assert_eq!(size_for(3 * MIB, true, true), 8 * MIB);
+    }
+
+    /// Windows of title memory in the card's memory with no RAM side
+    /// (`crate::shadow`, `window_card_only`), on the host GPU: what goes up
+    /// is read from title memory itself.
+    mod windows_on_the_card {
+        use super::super::*;
+        use std::sync::Arc;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+
+        const LEN: usize = 1 << 20;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+
+        /// Write-watched title memory of the test's own (never given back),
+        /// filled with `seed`'s bytes.
+        fn title(seed: u8) -> &'static mut [u8] {
+            title_with(seed, true)
+        }
+
+        /// [`title`], write-watched or not (`watch`).
+        fn title_with(seed: u8, watch: bool) -> &'static mut [u8] {
+            let watched = if watch { MEM_WRITE_WATCH } else { 0 };
+            // SAFETY: a plain allocation of our own.
+            let at = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    LEN,
+                    MEM_RESERVE | MEM_COMMIT | watched,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(!at.is_null());
+            // SAFETY: `LEN` bytes just committed.
+            let title = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), LEN) };
+            for (i, b) in title.iter_mut().enumerate() {
+                *b = (i * 7 + i / 251) as u8 ^ seed;
+            }
+            title
+        }
+
+        /// Runs what `record` puts into a list of ours, and waits for it.
+        fn run(host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) {
+            let (allocator, list) = host.make_prelude().expect("a list");
+            // SAFETY: objects of our own, waited for before they go.
+            unsafe {
+                allocator.Reset().expect("reset");
+                list.Reset(&allocator, None).expect("reset");
+                record(&list);
+                list.Close().expect("closed");
+                let fence: ID3D12Fence = host
+                    .device
+                    .CreateFence(0, D3D12_FENCE_FLAG_NONE)
+                    .expect("a fence");
+                host.queue
+                    .ExecuteCommandLists(&[Some(list.cast().expect("a list"))]);
+                host.queue.Signal(&fence, 1).expect("signalled");
+                while fence.GetCompletedValue() < 1 {
+                    std::thread::yield_now();
+                }
+            }
+        }
+
+        /// What the window's card side holds.
+        fn on_card(host: &Host, shadow: &Shadow) -> Vec<u8> {
+            let (back, data) = host.shared_buffer(LEN as u64).expect("a buffer");
+            // SAFETY: an open list; live buffers of `LEN` bytes or more.
+            run(host, |list| unsafe {
+                list.CopyBufferRegion(&back, 0, &shadow.buffer, 0, LEN as u64)
+            });
+            // SAFETY: the mapping, `LEN` bytes; the copy into it has run.
+            unsafe { std::slice::from_raw_parts(data.cast_const(), LEN) }.to_vec()
+        }
+
+        /// A refresh of the whole window, then its sends up, as a
+        /// submission does (`Host::card_before`): the ranges sent.
+        fn send_up(host: &Host, shadow: &Arc<Shadow>) -> Vec<(usize, usize)> {
+            refresh(shadow);
+            send(host, shadow)
+        }
+
+        /// A refresh of the whole window.
+        fn refresh(shadow: &Shadow) {
+            let (start, len) = shadow.span();
+            shadow.update(start as usize, len as usize);
+        }
+
+        /// The window's sends up, as a submission takes and records them:
+        /// the ranges sent.
+        fn send(host: &Host, shadow: &Arc<Shadow>) -> Vec<(usize, usize)> {
+            let ranges = shadow.take_dirty();
+            if ranges.is_empty() {
+                return ranges;
+            }
+            let dirty = vec![(shadow.clone(), ranges.clone())];
+            let own = take(host, &dirty).expect("sends of the submission's own");
+            // SAFETY: an open list of ours.
+            run(host, |list| unsafe {
+                own.record(host, list, &dirty, |_| false, None)
+            });
+            ranges
+        }
+
+        #[test]
+        fn a_window_with_no_ram_side_sends_title_memory_up() {
+            let Some(host) = host() else {
+                return; // no host GPU
+            };
+            let title = title(0x5a);
+            let shadow = Shadow::test_card_only_window(title.as_ptr() as u64, LEN as u64)
+                .expect("a window on the card");
+            assert!(shadow.carded(), "on the card");
+            assert!(shadow.card_data().is_null(), "no RAM side");
+            assert!(
+                shadow
+                    .card_sides()
+                    .is_some_and(|(staging, before, _)| staging.is_none() && before.is_none())
+            );
+            assert!(shadow.card_held(0, LEN).is_empty(), "nothing held in RAM");
+            let [count, bytes] = crate::shadow::card_only_windows();
+            assert!(
+                count >= 1 && bytes >= LEN as u64,
+                "counted: {count} windows, {bytes} bytes"
+            );
+            let sent = send_up(host, &shadow);
+            assert_eq!(sent, [(0, LEN)], "the whole window goes up the first time");
+            assert!(
+                on_card(host, &shadow) == title,
+                "the card holds title memory"
+            );
+            assert!(shadow.card_data().is_null(), "still no RAM side");
+        }
+
+        #[test]
+        fn a_change_to_title_memory_reaches_the_card_at_the_next_send() {
+            let Some(host) = host() else {
+                return; // no host GPU
+            };
+            let title = title(0x33);
+            let shadow = Shadow::test_card_only_window(title.as_ptr() as u64, LEN as u64)
+                .expect("a window on the card");
+            send_up(host, &shadow);
+            assert!(!shadow.unwatched(), "the window's memory is write-watched");
+            // A dword, and a run across a 64 KiB line.
+            title[70_000..70_004].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+            title[(3 << 16) - 100..(3 << 16) + 100].fill(0xc3);
+            let sent = send_up(host, &shadow);
+            let bytes: usize = sent.iter().map(|r| r.1 - r.0).sum();
+            assert!(
+                bytes > 0 && bytes <= 3 << 16,
+                "only the pages written go up: {sent:x?}"
+            );
+            assert!(on_card(host, &shadow) == title, "the card holds the change");
+            assert!(
+                send_up(host, &shadow).is_empty(),
+                "nothing changed, nothing goes up"
+            );
+        }
+
+        #[test]
+        fn the_first_declared_write_gives_the_window_its_ram_side_filled_from_title_memory() {
+            let Some(host) = host() else {
+                return; // no host GPU
+            };
+            let title = title(0x96);
+            let shadow = Shadow::test_card_only_window(title.as_ptr() as u64, LEN as u64)
+                .expect("a window on the card");
+            send_up(host, &shadow);
+            // Changed after the last send: the RAM side takes title memory as it is.
+            title[200_000..200_100].fill(0x11);
+            let at = title.as_ptr() as usize + 4096;
+            shadow.writing(at, 256);
+            assert!(!shadow.card_data().is_null(), "a RAM side");
+            assert!(
+                shadow
+                    .card_sides()
+                    .is_some_and(|(staging, ..)| staging.is_some())
+            );
+            assert!(
+                shadow.card_held(0, LEN) == title,
+                "filled whole from title memory"
+            );
+            assert_eq!(shadow.take_dirty(), [(0, LEN)], "all of it goes up next");
+            assert!(
+                shadow.writes_pending_in(at, at + 256),
+                "the write is declared"
+            );
+        }
+
+        #[test]
+        fn a_window_made_as_before_keeps_its_ram_side() {
+            let Some(host) = host() else {
+                return; // no host GPU
+            };
+            for card_only in [false, true] {
+                // `true`: the card had no room, so the window is made as on a
+                // larger PC.
+                let title = title(0x0f);
+                let shadow = Shadow::test_ram_window(title.as_ptr() as u64, LEN as u64, card_only)
+                    .expect("a window");
+                assert!(!shadow.card_data().is_null(), "a RAM side");
+                if card_only {
+                    assert!(!shadow.carded(), "no card side after the card had no room");
+                }
+                shadow.update(title.as_ptr() as usize, LEN);
+                // SAFETY: the RAM side's mapping, `LEN` bytes.
+                let held = unsafe { std::slice::from_raw_parts(shadow.card_data(), LEN) };
+                assert!(held == title, "the RAM side holds title memory");
+                if shadow.carded() {
+                    send_up(host, &shadow);
+                    assert!(on_card(host, &shadow) == title, "the card side too");
+                }
+            }
+        }
+
+        /// The T7.2 verifier's `round_trip`: what the title writes reaches
+        /// the card at the next refresh, also when it writes after the
+        /// refresh's asking, in write-watched memory (`watch`) or not.
+        fn round_trip(watch: bool) {
+            let Some(host) = host() else {
+                return; // no host GPU
+            };
+            let title = title_with(0x77, watch);
+            let shadow = Shadow::test_card_only_window(title.as_ptr() as u64, LEN as u64)
+                .expect("a window on the card");
+            send_up(host, &shadow);
+            assert!(on_card(host, &shadow) == title, "the first send");
+            title[70_000..70_004].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+            title[(3 << 16) - 100..(3 << 16) + 100].fill(0xc3);
+            send_up(host, &shadow);
+            assert!(on_card(host, &shadow) == title, "the next refresh");
+            // Written after the refresh's asking: on a page it took, and on
+            // one it did not.
+            title[200_000..200_008].fill(0x11);
+            refresh(&shadow);
+            title[200_000..200_008].fill(0x22);
+            title[500_000..500_008].fill(0x33);
+            send(host, &shadow);
+            let card = on_card(host, &shadow);
+            assert_eq!(
+                card[200_000..200_008],
+                [0x22; 8],
+                "read at the send: as new as title memory"
+            );
+            send_up(host, &shadow);
+            assert!(
+                on_card(host, &shadow) == title,
+                "a write after the asking goes up at the next refresh"
+            );
+        }
+
+        #[test]
+        fn writes_reach_the_card_at_the_next_refresh_in_watched_memory() {
+            round_trip(true);
+        }
+
+        #[test]
+        fn writes_reach_the_card_at_the_next_refresh_in_unwatched_memory() {
+            round_trip(false);
+        }
+
+        /// The T7.2 verifier's stress: a first declared write gives the window
+        /// its RAM side (`make_ram_side`) on another thread while the title
+        /// writes the window and submissions refresh and send it. Once the
+        /// title stops, a refresh and a send leave the RAM side and the card
+        /// as title memory.
+        #[test]
+        fn a_window_given_its_ram_side_while_written_and_sent_ends_as_title_memory() {
+            use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+            let Some(host) = host() else {
+                return; // no host GPU
+            };
+            for round in 0..20u64 {
+                let at = title(round as u8).as_ptr() as usize;
+                let shadow = Shadow::test_card_only_window(at as u64, LEN as u64)
+                    .expect("a window on the card");
+                send_up(host, &shadow);
+                let stop = AtomicBool::new(false);
+                std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let mut k = 0u32;
+                        while !stop.load(Relaxed) {
+                            let off = ((k as usize * 4099 * 4) % LEN) & !3;
+                            // SAFETY: title memory of the test's own; nothing
+                            // holds a reference to it meanwhile.
+                            unsafe { ((at + off) as *mut u32).write_volatile(k) };
+                            k = k.wrapping_add(1);
+                        }
+                    });
+                    let maker = s.spawn(|| {
+                        std::thread::sleep(std::time::Duration::from_micros(150 * round));
+                        assert!(shadow.make_ram_side(), "a RAM side");
+                    });
+                    for _ in 0..30 {
+                        send_up(host, &shadow);
+                    }
+                    maker.join().expect("made");
+                    assert!(!shadow.card_only(), "round {round}: converted");
+                    for _ in 0..5 {
+                        send_up(host, &shadow);
+                    }
+                    stop.store(true, Relaxed);
+                });
+                send_up(host, &shadow);
+                // SAFETY: title memory of the test's own; the writer is done.
+                let title = unsafe { std::slice::from_raw_parts(at as *const u8, LEN) };
+                assert!(
+                    shadow.card_held(0, LEN) == title,
+                    "round {round}: the RAM side"
+                );
+                let card = on_card(host, &shadow);
+                let first = card.iter().zip(title).position(|(a, b)| a != b);
+                assert!(
+                    first.is_none(),
+                    "round {round}: the card differs at {first:?}"
+                );
+            }
+        }
     }
 }

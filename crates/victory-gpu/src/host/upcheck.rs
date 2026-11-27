@@ -515,7 +515,8 @@ fn look(host: &Host) -> Option<u64> {
     let copies = crate::shadow::carded_copies();
     // (copy, offset, bytes)
     let mut pieces: Vec<(std::sync::Arc<Shadow>, usize, usize)> = Vec::new();
-    for shadow in &copies {
+    // (A window with no RAM side has no CPU side to compare with.)
+    for shadow in copies.iter().filter(|s| !s.card_only()) {
         // What has not gone up yet differs rightly.
         let dirty = shadow.card_dirty_now();
         let len = shadow.span().1 as usize & !3;
@@ -541,7 +542,7 @@ fn look(host: &Host) -> Option<u64> {
             list.SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
             let mut bound = 0;
             for (i, (shadow, at, n)) in pieces.iter().enumerate() {
-                let Some((staging, ..)) = shadow.card_sides() else {
+                let Some((Some(staging), ..)) = shadow.card_sides() else {
                     continue;
                 };
                 if bound != shadow.id() {

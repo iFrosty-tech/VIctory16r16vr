@@ -59,6 +59,28 @@ go to keep the budget. While a place loads, a shader that picks such a slot
 reads zeros for a frame or a few: wrong geometry or pixels for a moment, and
 in rare cases a hang where the data steers the shader.
 `VICTORY_HEAP_PASS_MB` sets the budget (below).
+Windows of title memory outside buffers go to the card's memory with no RAM
+side, up to 2048 MiB of them, while a fifth of the card's budget is free
+(`crates/victory-gpu/src/shadow.rs`, `window_card_only`). A refresh only notes
+the pages the title changed; before the submission they are read from title
+memory into the memory the submission sends from and copied to the card
+(`crates/victory-gpu/src/host/send.rs`), so such a window holds no RAM. That
+memory is made for what each submission sends and given back when it has run
+(at most 256 MiB of it is kept), so while a place loads it briefly holds the
+new windows' bytes. Where the card has no room, a window is made in RAM as on
+a larger PC. A window that shaders are declared to write gets its RAM side
+then, filled from title memory (none was in the runs measured). These windows
+count against the heap pass's budget above with their whole length, as a
+copy in RAM does: a new window goes up whole the first time, through the
+memory the submission sends from, which is RAM and has no cap (a burst of
+about 1.1 GB of new windows could make it a buffer of 2 GiB). So while a
+place loads they are held back with the copies in RAM, and slots that show
+them read zeros meanwhile. They are not counted with the host copies of
+title memory on the `memory: ` line. The sweep lets idle ones go as any
+other window. `VICTORY_CARD_WINDOWS_MB=<n>`
+keeps the meaning it had on any PC: up to `n` MiB of windows on the card, each
+with its RAM side too, and `0` none. With `VICTORY_SEND_OWN=0` windows stay in
+RAM as on a larger PC.
 Pipelines are made by at most 4 workers instead of two thirds of
 the logical cores (10 on 16 threads), besides the 2 that make passes over the
 screen; a quarter of them (so 1) may make the slow ones no draw has asked
@@ -164,7 +186,8 @@ the highest value seen for the process figures.
 | --- | --- |
 | `host RAM budgets: ` | Once, at first use, early in the run: whether the budgets of a smaller PC apply (`limited`), and the PC's RAM. |
 | `card memory the CPU maps` | Once, when the device is made, right before the `video memory as the system counts it, when the device is made` line (the PC's memory shared with the card: its budget): whether the CPU can map the card's memory (a resizable BAR, with a system and driver that offer it), which `VICTORY_WINDOWS_BAR_MB` and `VICTORY_SEND_BAR=1` need. |
-| `memory: ` | Private bytes, how much of it is in physical memory (the working set), and what the PC has free and left to commit. |
+| `windows of title memory in the card's memory` | Once, at the first window: the most MiB of windows on the card (`card_windows_mb`), whether they have no RAM side (`card_only`), and `limited`. |
+| `memory: ` | Private bytes, how much of it is in physical memory (the working set), and what the PC has free and left to commit. Then the host copies of title memory alive and, of them, the windows outside buffers; then the *windows outside buffers on the card alone, with no RAM side*, which are counted in neither of those. |
 | `video memory as the system counts it, with the memory line` | The card's own memory and *the PC's shared with the card*: its budget and how much is in use. On a 16 GB PC this budget is about half the RAM. |
 | `memory map (` | Committed bytes by kind and how much of each is in physical memory. |
 | `memory map, other private allocations by size` | The rest, grouped by allocation size: the sizes name their owners. |
