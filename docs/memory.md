@@ -145,6 +145,14 @@ reset (the PC out of memory), the log says
 `no host list for a list at its reset` once, and what the list records until
 its next reset is left out. On the `memory, host lists:` line, *parked on
 title lists* then stays near 0.
+Texture fills with zeros (what the title's first copy into its texture does
+not write, and the new levels of a texture given memory level by level) copy
+from one shared upload buffer of zeros, filled once and made bigger when a
+level needs more: at least 1 MiB, and as large as the largest level filled so
+far (`crates/victory-gpu/src/texture.rs`, `Zeros`). Before, each fill made a
+buffer of zeros as large as the whole texture, alive until its list was reset
+after the bury lag. A bigger buffer replaces the shared one; the old one goes
+when the lists that read it are reset.
 The bury lag stays 64 and the spare scratch 1 GiB: both guard against device
 losses. Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number

@@ -1098,9 +1098,117 @@ impl Drop for Claimed {
     }
 }
 
+/// The zeros texture fills copy from where little RAM limits the budgets
+/// ([`Zeros::buffer`]).
+static ZEROS: Zeros = Zeros(Mutex::new(None));
+
+/// The least the shared zeros are made with, so that the many small fills
+/// share the first buffer.
+const ZEROS_LEAST: u64 = 1 << 20;
+
+/// One upload buffer of zeros for the host's texture fills, and its bytes:
+/// filled once when it is made, then only read by copies. A fill that needs
+/// more than it holds makes a bigger one in its place. Each fill made one of
+/// its own, alive until its list was reset, so a burst of new textures held
+/// a buffer of zeros per texture for the bury lag.
+#[derive(Default)]
+struct Zeros(Mutex<Option<(ID3D12Resource, u64)>>);
+
+/// Where a fill that needs `need` bytes of zeros reads them from.
+#[derive(Debug, PartialEq, Eq)]
+enum ZeroFrom {
+    /// A buffer of its own.
+    Own,
+    /// The shared zeros as they are.
+    Shared,
+    /// New shared zeros of these bytes, in place of the ones that hold less.
+    Grown(u64),
+}
+
+/// Where a fill of `need` bytes reads its zeros, the shared zeros holding
+/// `held` bytes (0: none yet): where `limited` (little RAM limits the
+/// budgets), from the shared zeros, made bigger when they hold less;
+/// elsewhere from a buffer of its own.
+fn zeros_from(need: u64, held: u64, limited: bool) -> ZeroFrom {
+    if !limited {
+        ZeroFrom::Own
+    } else if need <= held {
+        ZeroFrom::Shared
+    } else {
+        ZeroFrom::Grown(need.max(ZEROS_LEAST))
+    }
+}
+
+impl Zeros {
+    /// A buffer that holds at least `need` bytes of zeros for a fill
+    /// recorded in `list`, which holds it until it is reset ([`zeros_from`]
+    /// chooses which). Shared zeros that a bigger buffer replaces stay alive
+    /// until the lists that read them are reset, those in flight among them.
+    fn buffer(
+        &self,
+        list: &HostList,
+        host: &crate::host::Host,
+        need: u64,
+        limited: bool,
+    ) -> Option<ID3D12Resource> {
+        let mut shared = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let held = shared.as_ref().map_or(0, |(_, bytes)| *bytes);
+        let buffer = match zeros_from(need, held, limited) {
+            ZeroFrom::Own => {
+                drop(shared);
+                let (buffer, data) = list.upload(host, need)?;
+                // SAFETY: a mapped buffer of `need` bytes, just made.
+                unsafe { std::ptr::write_bytes(data, 0, need as usize) };
+                return Some(buffer);
+            }
+            ZeroFrom::Shared => shared.as_ref()?.0.clone(),
+            ZeroFrom::Grown(bytes) => {
+                let (buffer, data) = host.upload_buffer(bytes)?;
+                crate::host::name(&buffer, || format!("texture zeros {bytes:#x}"));
+                // SAFETY: a mapped buffer of `bytes` bytes, just made.
+                unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
+                *shared = Some((buffer.clone(), bytes));
+                buffer
+            }
+        };
+        list.keep(&buffer);
+        Some(buffer)
+    }
+}
+
+/// The bytes of the largest of the subresources laid out by `footprints`
+/// (in order, from offset 0) in `total` bytes, with what aligns the next.
+fn largest_part(footprints: &[D3D12_PLACED_SUBRESOURCE_FOOTPRINT], total: u64) -> u64 {
+    let ends = footprints
+        .iter()
+        .skip(1)
+        .map(|next| next.Offset)
+        .chain([total]);
+    footprints
+        .iter()
+        .zip(ends)
+        .map(|(part, end)| end.saturating_sub(part.Offset))
+        .max()
+        .unwrap_or(0)
+}
+
 /// Records copies of zeros into every subresource of `texture`, which is in
 /// the copy destination state.
 pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12Resource) {
+    let limited = crate::residency::limited_host_ram();
+    zeros_with(list, host, texture, &ZEROS, limited);
+}
+
+/// [`zeros`]: where `limited`, every subresource is copied from the start of
+/// `shared`, which holds the largest of them; elsewhere from a buffer of its
+/// own laid out as the whole texture.
+fn zeros_with(
+    list: &HostList,
+    host: &crate::host::Host,
+    texture: &ID3D12Resource,
+    shared: &Zeros,
+    limited: bool,
+) {
     // SAFETY: a live resource.
     let d = unsafe { texture.GetDesc() };
     let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(d.DepthOrArraySize) };
@@ -1115,12 +1223,19 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     if bytes == 0 || bytes == u64::MAX {
         return;
     }
-    let Some((buffer, data)) = list.upload(host, bytes) else {
+    let need = if limited {
+        largest_part(&footprints, bytes)
+    } else {
+        bytes
+    };
+    let Some(buffer) = shared.buffer(list, host, need, limited) else {
         return;
     };
-    // SAFETY: a mapped buffer of `bytes` bytes, just made.
-    unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
     for (i, footprint) in footprints.iter().enumerate() {
+        let footprint = &D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: if limited { 0 } else { footprint.Offset },
+            ..*footprint
+        };
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -1173,6 +1288,7 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
         crate::list::ensure_state(list, resource, COPY_DEST);
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
+        let limited = crate::residency::limited_host_ram();
         for level in (0..u32::from(d.MipLevels).min(32)).filter(|&level| fresh & (1u32 << level) != 0) {
             let mut footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
             let mut bytes = 0u64;
@@ -1181,14 +1297,13 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 host.device
                     .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
             }
-            let Some((buffer, data)) = list.upload(host, bytes) else {
+            // (The footprint starts at offset 0, where the zeros start.)
+            let Some(buffer) = ZEROS.buffer(list, host, bytes, limited) else {
                 // (With the levels that share its tiles, if it is one of
                 // the small ones.)
                 unzeroed |= tiled.with_level(level);
                 continue;
             };
-            // SAFETY: a mapped buffer of `bytes` bytes, just made.
-            unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
                 pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -2417,6 +2532,297 @@ mod allocation_costs {
             };
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
+        }
+    }
+}
+
+#[cfg(test)]
+mod zero_tests {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    use windows::core::Interface;
+
+    use super::*;
+
+    fn raw(buffer: &ID3D12Resource) -> usize {
+        buffer.as_raw() as usize
+    }
+
+    /// The shared zeros' bytes (`None`: none made).
+    fn held(shared: &Zeros) -> Option<u64> {
+        shared.0.lock().unwrap().as_ref().map(|(_, bytes)| *bytes)
+    }
+
+    /// An RGBA8 texture of `layers` slices and `levels` levels, in the copy
+    /// destination state.
+    fn texture(
+        host: &crate::host::Host,
+        width: u64,
+        height: u32,
+        layers: u16,
+        levels: u16,
+    ) -> ID3D12Resource {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: width,
+            Height: height,
+            DepthOrArraySize: layers,
+            MipLevels: levels,
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let mut texture = None;
+        // SAFETY: plain creation.
+        unsafe {
+            host.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut texture,
+                )
+                .unwrap();
+        }
+        texture.unwrap()
+    }
+
+    /// The texture's subresources laid out from offset 0: their footprints,
+    /// rows, bytes of a row, and the bytes in all.
+    fn layout(
+        host: &crate::host::Host,
+        texture: &ID3D12Resource,
+    ) -> (
+        Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
+        Vec<u32>,
+        Vec<u64>,
+        u64,
+    ) {
+        // SAFETY: a live resource.
+        let d = unsafe { texture.GetDesc() };
+        let count = u32::from(d.MipLevels) * u32::from(d.DepthOrArraySize);
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+        let (mut rows, mut row_bytes, mut total) =
+            (vec![0u32; count as usize], vec![0u64; count as usize], 0);
+        // SAFETY: outputs for `count` subresources.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                &d,
+                0,
+                count,
+                0,
+                Some(footprints.as_mut_ptr()),
+                Some(rows.as_mut_ptr()),
+                Some(row_bytes.as_mut_ptr()),
+                Some(&mut total),
+            );
+        }
+        (footprints, rows, row_bytes, total)
+    }
+
+    fn subresource(texture: &ID3D12Resource, index: usize) -> D3D12_TEXTURE_COPY_LOCATION {
+        D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer the location never releases.
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                SubresourceIndex: index as u32,
+            },
+        }
+    }
+
+    fn placed(
+        buffer: &ID3D12Resource,
+        footprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    ) -> D3D12_TEXTURE_COPY_LOCATION {
+        D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: footprint,
+            },
+        }
+    }
+
+    /// Writes `byte` into every texel of `texture` and waits for it.
+    fn fill(host: &crate::host::Host, texture: &ID3D12Resource, byte: u8) {
+        let (footprints, _, _, total) = layout(host, texture);
+        let list = host.new_list().unwrap();
+        let (buffer, data) = list.upload(host, total).unwrap();
+        // SAFETY: a mapped buffer of `total` bytes; an open list and live
+        // resources.
+        unsafe {
+            std::ptr::write_bytes(data, byte, total as usize);
+            for (i, footprint) in footprints.iter().enumerate() {
+                list.list.CopyTextureRegion(
+                    &subresource(texture, i),
+                    0,
+                    0,
+                    0,
+                    &placed(&buffer, *footprint),
+                    None,
+                );
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+    }
+
+    /// The bytes of every row of every subresource of `texture`, which is
+    /// left in the copy destination state.
+    fn read_back(host: &crate::host::Host, texture: &ID3D12Resource) -> Vec<u8> {
+        let (footprints, rows, row_bytes, total) = layout(host, texture);
+        let list = host.new_list().unwrap();
+        let buffer = host.read_back_buffer(total).unwrap();
+        let (dest, source) = (
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+        );
+        // SAFETY: an open list and live resources.
+        unsafe {
+            list.list
+                .ResourceBarrier(&[crate::host::transition(texture, dest, source)]);
+            for (i, footprint) in footprints.iter().enumerate() {
+                list.list.CopyTextureRegion(
+                    &placed(&buffer, *footprint),
+                    0,
+                    0,
+                    0,
+                    &subresource(texture, i),
+                    None,
+                );
+            }
+            list.list
+                .ResourceBarrier(&[crate::host::transition(texture, source, dest)]);
+        }
+        list.close();
+        host.execute(&[&list]);
+        let mut data = std::ptr::null_mut();
+        let mut out = Vec::new();
+        // SAFETY: a read-back buffer of `total` bytes the card has written;
+        // every row read lies in it.
+        unsafe {
+            buffer.Map(0, None, Some(&mut data)).unwrap();
+            let all = std::slice::from_raw_parts(data.cast::<u8>(), total as usize);
+            for (i, footprint) in footprints.iter().enumerate() {
+                let pitch = footprint.Footprint.RowPitch as usize;
+                for row in 0..rows[i] as usize * footprint.Footprint.Depth as usize {
+                    let at = footprint.Offset as usize + row * pitch;
+                    out.extend_from_slice(&all[at..at + row_bytes[i] as usize]);
+                }
+            }
+            buffer.Unmap(0, None);
+        }
+        out
+    }
+
+    /// Where little RAM limits the budgets, two fills read one shared
+    /// buffer of zeros, and a fill that needs more than it holds makes a
+    /// bigger one, which the fills after it share.
+    #[test]
+    fn little_ram_fills_share_one_zero_buffer_that_a_larger_fill_grows() {
+        assert_eq!(zeros_from(4096, 0, true), ZeroFrom::Grown(ZEROS_LEAST));
+        assert_eq!(zeros_from(4096, ZEROS_LEAST, true), ZeroFrom::Shared);
+        assert_eq!(zeros_from(ZEROS_LEAST, ZEROS_LEAST, true), ZeroFrom::Shared);
+        assert_eq!(
+            zeros_from(3 << 20, ZEROS_LEAST, true),
+            ZeroFrom::Grown(3 << 20)
+        );
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let shared = Zeros::default();
+        let list = host.new_list().unwrap();
+        let first = shared.buffer(&list, host, 4096, true).unwrap();
+        let second = shared.buffer(&list, host, 8192, true).unwrap();
+        assert_eq!(raw(&first), raw(&second), "two fills share one buffer");
+        assert_eq!(held(&shared), Some(ZEROS_LEAST));
+        let larger = shared.buffer(&list, host, 3 << 20, true).unwrap();
+        assert_ne!(
+            raw(&larger),
+            raw(&first),
+            "a larger fill makes a bigger buffer"
+        );
+        assert_eq!(held(&shared), Some(3 << 20));
+        // SAFETY: a live resource.
+        assert!(unsafe { larger.GetDesc() }.Width >= 3 << 20);
+        let after = shared.buffer(&list, host, 4096, true).unwrap();
+        assert_eq!(
+            raw(&after),
+            raw(&larger),
+            "the fills after it share the bigger one"
+        );
+        list.close();
+    }
+
+    /// Elsewhere each fill makes a buffer of zeros of its own, as before,
+    /// and no shared one is made.
+    #[test]
+    fn enough_ram_gives_each_fill_a_zero_buffer_of_its_own() {
+        assert_eq!(zeros_from(4096, 0, false), ZeroFrom::Own);
+        assert_eq!(zeros_from(4096, 1 << 30, false), ZeroFrom::Own);
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let shared = Zeros::default();
+        let list = host.new_list().unwrap();
+        let first = shared.buffer(&list, host, 4096, false).unwrap();
+        let second = shared.buffer(&list, host, 4096, false).unwrap();
+        assert_ne!(raw(&first), raw(&second), "each fill has its own buffer");
+        assert_eq!(held(&shared), None);
+        list.close();
+    }
+
+    #[test]
+    fn the_largest_part_spans_to_the_next_offset_or_the_end() {
+        let at = |offset| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            ..Default::default()
+        };
+        assert_eq!(largest_part(&[at(0), at(4096), at(5120)], 5376), 4096);
+        assert_eq!(largest_part(&[at(0), at(512)], 8192), 7680);
+        assert_eq!(largest_part(&[], 0), 0);
+    }
+
+    /// A texture filled with zeros reads back as zeros in every subresource:
+    /// where little RAM limits the budgets through the shared zeros (a small
+    /// texture, then one whose largest level is more than they hold, which
+    /// makes them bigger), and elsewhere through a buffer of each fill's own.
+    #[test]
+    fn a_texture_filled_with_zeros_reads_back_as_zeros() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        for limited in [true, false] {
+            let shared = Zeros::default();
+            for (width, height) in [(64, 64), (1024, 512)] {
+                let texture = texture(host, width, height, 2, 3);
+                fill(host, &texture, 0xab);
+                assert!(
+                    read_back(host, &texture).iter().all(|&b| b == 0xab),
+                    "the texels before the fill"
+                );
+                let list = host.new_list().unwrap();
+                zeros_with(&list, host, &texture, &shared, limited);
+                list.close();
+                host.execute(&[&list]);
+                let texels = read_back(host, &texture);
+                assert!(
+                    texels.iter().all(|&b| b == 0),
+                    "zeros, {width}x{height}, limited: {limited}"
+                );
+            }
+            // A level of 1024x512 RGBA8 texels: 2 MiB.
+            assert_eq!(held(&shared), limited.then_some(2 << 20));
         }
     }
 }
