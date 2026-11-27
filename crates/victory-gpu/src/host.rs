@@ -1488,6 +1488,13 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// An upload a list's prelude records ([`HostList::uploads_left_out`]): the
+/// staging buffer, and the host copy it goes into.
+type Upload = (
+    std::sync::Arc<crate::texture::Staging>,
+    std::sync::Arc<crate::resource::HostTexture>,
+);
+
 /// Whether a host list's prelude is made when the list first needs one. A
 /// prelude runs the texture transitions and twin copies a list needs before
 /// it; lists that name no texture never have one, and every host list was
@@ -2603,6 +2610,12 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    /// Textures the list samples without recording their upload
+    /// ([`crate::texture::LeftOut`]), and the staging buffers (by address)
+    /// whose upload it records: at submission, after its steps
+    /// ([`HostList::uploads_left_out`]).
+    left_out: Vec<crate::texture::LeftOut>,
+    uploaded: Vec<usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
     writes: Vec<(usize, crate::queue::Written, usize)>,
@@ -6101,7 +6114,10 @@ impl Host {
         for (_run, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
-            if let Some(prelude) = list.prelude() {
+            // What the submission found changed of the textures the list
+            // samples without its own upload goes into its prelude.
+            let uploads = list.uploads_left_out(&mut batch);
+            if let Some(prelude) = list.prelude(&uploads) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -7137,8 +7153,11 @@ impl HostList {
     /// its real state to the one the list starts with; the textures' real
     /// states become those the list ends with. For depth textures with a
     /// colour twin it first copies the side the list uses as it finds it
-    /// from the other, if a list submitted earlier left it behind.
-    fn prelude(&self) -> Option<ID3D12CommandList> {
+    /// from the other, if a list submitted earlier left it behind. And it
+    /// uploads the textures the list samples without its own upload that
+    /// the submission found changed (`uploads`,
+    /// [`HostList::uploads_left_out`]).
+    fn prelude(&self, uploads: &[Upload]) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7193,13 +7212,34 @@ impl HostList {
                 }
             }
         }
+        // The uploads, in the same way: each texture to the copy destination
+        // state and from there to the state the list starts with (once, if
+        // two staging buffers of the list go into one texture).
+        for (_, copy) in uploads {
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            let real = copy.state.load(Ordering::Relaxed);
+            if copying.insert(key, COPY_DEST).is_none() && real != COPY_DEST {
+                to_copy.push(transition(
+                    &copy.texture,
+                    host_state(real),
+                    host_state(COPY_DEST),
+                ));
+                if !states.contains_key(&key) {
+                    barriers.push(transition(
+                        &copy.texture,
+                        host_state(COPY_DEST),
+                        host_state(real),
+                    ));
+                }
+            }
+        }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
             let real = copying.get(key).copied().unwrap_or(real);
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
-        if barriers.is_empty() && syncs.is_empty() {
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
         let Some((allocator, list)) = self
@@ -7219,6 +7259,10 @@ impl HostList {
                 }
                 for (depth, twin, colour) in &syncs {
                     record_twin_copy(list, &depth.texture, twin, *colour);
+                }
+                for (staging, copy) in uploads {
+                    // (The list's `left_out` holds both until it is reset.)
+                    crate::texture::record_copies(&list, staging, &copy.texture, |_, _| {});
                 }
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
@@ -7814,6 +7858,59 @@ impl HostList {
         self.deferred().copies.push(Step::Texture(staging));
     }
 
+    /// The list samples a texture without recording its upload: what the
+    /// check at its submission finds changed is uploaded in its prelude
+    /// ([`HostList::uploads_left_out`]).
+    pub(crate) fn leave_out(&self, left: crate::texture::LeftOut) {
+        self.deferred().left_out.push(left);
+    }
+
+    /// The list records the upload of `staging`: the lists after it in a
+    /// submission sample what the staging buffer holds when it is sent.
+    pub(crate) fn upload_recorded(&self, staging: &std::sync::Arc<crate::texture::Staging>) {
+        self.deferred().uploaded.push(staging_key(staging));
+    }
+
+    /// At submission, after the list's steps and before its prelude, on
+    /// the submitting thread: of the textures it samples without recording
+    /// their upload, those whose upload its prelude records
+    /// ([`Textures::left_out`]), as staging buffer and host copy, noted
+    /// uploaded. Then the list's own uploads are noted for the lists after
+    /// it.
+    fn uploads_left_out(&self, batch: &mut Batch) -> Vec<Upload> {
+        let deferred = self.deferred();
+        let mut uploads = Vec::new();
+        if !deferred.left_out.is_empty() {
+            let left: Vec<_> = deferred
+                .left_out
+                .iter()
+                .map(crate::texture::LeftOut::staging)
+                .collect();
+            let upload = batch.textures.left_out(&left, wide_textures());
+            for (left, upload) in deferred.left_out.iter().zip(upload) {
+                // Counted here, where it is known: recorded, or left out
+                // because the texture did not change.
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(
+                    if upload {
+                        crate::copystat::C::TexUploads
+                    } else {
+                        crate::copystat::C::TexSkipped
+                    },
+                    1,
+                );
+                if upload {
+                    left.uploading();
+                    uploads.push((left.staging().clone(), left.copy().clone()));
+                }
+            }
+        }
+        for &key in &deferred.uploaded {
+            batch.textures.upload_recorded(key);
+        }
+        uploads
+    }
+
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges). Copies and fills that
@@ -7926,12 +8023,7 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
-                    if batch.texture_due(staging) {
-                        batch.due.push(staging.clone());
-                        if !wide_textures() {
-                            batch.refresh_textures();
-                        }
-                    }
+                    batch.textures.asked(staging, wide_textures());
                     continue;
                 }
             };
@@ -8156,6 +8248,8 @@ mod wide_refresh_tests {
 /// lists of a world submission sample the same textures, and a texture in
 /// physical-page memory is hashed whole each time it is checked. Checked
 /// once, it is checked again only after a step that writes title memory.
+/// And the textures an upload of the submission so far takes, for the
+/// lists that sample one without recording its upload ([`Textures`]).
 #[derive(Default)]
 struct Batch {
     refreshes: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
@@ -8164,11 +8258,7 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: ByCopy<usize>,
-    /// Staging buffers (by address) refreshed since the last title write,
-    /// or due to be.
-    textures: std::collections::HashSet<usize>,
-    /// Those due ([`Batch::refresh_textures`]).
-    due: Vec<std::sync::Arc<crate::texture::Staging>>,
+    textures: Textures<crate::texture::Staging>,
     /// What copies at their place in the submission's lists put into title
     /// memory ([`place`]): the host copy, the title address, the bytes.
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
@@ -8207,6 +8297,14 @@ fn ahead_of_writes() -> bool {
 /// earlier than its step: the title's bytes are the same until a step writes
 /// title memory, and behind such a step everything is asked for again, as it
 /// was.
+///
+/// A texture's refresh then comes before the note of a list's upload of it
+/// (`texture.rs`, `dirty`), which clears what the refresh found: the next
+/// list that samples it records no upload. What the check at that list's
+/// submission finds changed is uploaded in its prelude
+/// ([`Textures::left_out`]); before, its draws sampled what the texture held
+/// at its last upload: older frames of the startup video, every other
+/// present (run vblank-pacing L13-L14).
 fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
@@ -8395,10 +8493,438 @@ fn wide_fills() -> bool {
 /// card. What is new: the note of a list that its upload takes what the
 /// buffer then holds (`texture.rs`, `dirty`) may come ahead of the refresh
 /// an earlier list of the submission asked for, not behind it. The texture
-/// is then uploaded by a later list too, once more than needed.
+/// is then uploaded by a later list too, once more than needed. A texture
+/// that a list samples without recording its upload, and that no list
+/// before it in the submission uploads, is brought up to date before that
+/// list's prelude instead, with the list's others of the kind: what it
+/// finds changed is uploaded there ([`Textures::left_out`]).
 fn wide_textures() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
+}
+
+/// What a submission does with a texture's staging buffer, as [`Textures`]
+/// asks it: `crate::texture::Staging`, and a stand-in in tests.
+trait Staged: Send + Sync + 'static {
+    /// Detiles the texture's memory into the staging buffer if it changed.
+    fn refresh(&self);
+    /// Whether the staging buffer was detiled since a submitted list last
+    /// uploaded it: the host copy lacks what it holds.
+    fn behind(&self) -> bool;
+    /// An upload of a list being submitted takes what it holds.
+    fn landed(&self);
+}
+
+impl Staged for crate::texture::Staging {
+    fn refresh(&self) {
+        crate::texture::Staging::refresh(self);
+    }
+    fn behind(&self) -> bool {
+        crate::texture::Staging::behind(self)
+    }
+    fn landed(&self) {
+        crate::texture::Staging::landed(self);
+    }
+}
+
+/// The address [`Textures`] knows a staging buffer by.
+fn staging_key<T>(staging: &std::sync::Arc<T>) -> usize {
+    std::sync::Arc::as_ptr(staging) as *const () as usize
+}
+
+/// A submission's textures ([`Batch`]).
+struct Textures<S> {
+    /// Staging buffers (by address) refreshed since the last title write,
+    /// or due to be.
+    checked: std::collections::HashSet<usize>,
+    /// Those due ([`Textures::refresh`]).
+    due: Vec<std::sync::Arc<S>>,
+    /// Staging buffers (by address) whose upload a list of the submission so
+    /// far records, or its prelude does ([`Textures::left_out`]): the lists
+    /// after it sample what they hold when the submission is sent, which is
+    /// what every upload of the submission copies.
+    uploaded: std::collections::HashSet<usize>,
+}
+
+impl<S> Default for Textures<S> {
+    fn default() -> Self {
+        Textures {
+            checked: Default::default(),
+            due: Vec::new(),
+            uploaded: Default::default(),
+        }
+    }
+}
+
+impl<S> Textures<S> {
+    /// Whether `staging` is still to be refreshed in this submission (and
+    /// notes it refreshed).
+    fn checks<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
+        self.checked.insert(staging_key(staging))
+    }
+
+    /// Before a step that writes title memory: textures are checked again
+    /// after it.
+    fn title_written(&mut self) {
+        self.checked.clear();
+    }
+
+    /// A list of the submission records the upload of the staging buffer at
+    /// `key` ([`HostList::upload_recorded`]).
+    fn upload_recorded(&mut self, key: usize) {
+        self.uploaded.insert(key);
+    }
+}
+
+impl<S: Staged> Textures<S> {
+    /// A list's step asks for `staging`'s refresh: the first in the
+    /// submission (since the last title write) makes it due, done with the
+    /// others at the next flush with `wide` ([`wide_textures`]), else at once.
+    fn asked(&mut self, staging: &std::sync::Arc<S>, wide: bool) {
+        if self.checks(staging) {
+            self.due.push(staging.clone());
+            if !wide {
+                self.refresh(wide);
+            }
+        }
+    }
+
+    /// The textures due are brought up to date.
+    fn refresh(&mut self, wide: bool) {
+        refresh_each(std::mem::take(&mut self.due), wide);
+    }
+
+    /// Of the staging buffers `left` of the textures a list samples without
+    /// recording their upload (`crate::texture::LeftOut`), in its order:
+    /// whether its prelude uploads each, which is then noted uploaded. It
+    /// does if no list before it in the submission uploads it and the
+    /// submission's refresh of it found a change the host copy lacks: else
+    /// the list's draws would sample what the texture held before (with the
+    /// title's video decoder writing a ring of textures, an older frame, run
+    /// vblank-pacing L13-L14). Called after the list's steps and before its
+    /// prelude, on the submitting thread, in the submission's order: the
+    /// refreshes of `left` still due are done first, and only they (the
+    /// others keep their place). In front of the steps (`refresh_front`)
+    /// and without wide textures none is due by then.
+    fn left_out(&mut self, left: &[&std::sync::Arc<S>], wide: bool) -> Vec<bool> {
+        let open = |uploaded: &std::collections::HashSet<usize>, staging: &std::sync::Arc<S>| {
+            !uploaded.contains(&staging_key(staging))
+        };
+        if !self.due.is_empty() && left.iter().any(|staging| open(&self.uploaded, staging)) {
+            let asked: std::collections::HashSet<usize> = left
+                .iter()
+                .filter(|staging| open(&self.uploaded, staging))
+                .map(|staging| staging_key(staging))
+                .collect();
+            let (now, later) = std::mem::take(&mut self.due)
+                .into_iter()
+                .partition(|staging| asked.contains(&staging_key(staging)));
+            self.due = later;
+            refresh_each(now, wide);
+        }
+        left.iter()
+            .map(|staging| {
+                let upload = open(&self.uploaded, staging) && staging.behind();
+                if upload {
+                    staging.landed();
+                    self.uploaded.insert(staging_key(staging));
+                }
+                upload
+            })
+            .collect()
+    }
+}
+
+/// Brings `due` up to date: on several threads with `wide`
+/// ([`wide_textures`]) and two or more.
+fn refresh_each<S: Staged>(due: Vec<std::sync::Arc<S>>, wide: bool) {
+    if due.len() < 2 || !wide {
+        due.iter().for_each(|staging| staging.refresh());
+        return;
+    }
+    let _textures = crate::timeline::span("textures brought up to date");
+    // The time counted is the time it took, not the threads' sum.
+    let started = std::time::Instant::now();
+    let before = PREPARING[2].load(Ordering::Relaxed);
+    crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
+    let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
+    PREPARING[2].fetch_sub(
+        summed.saturating_sub(started.elapsed().as_micros() as u64),
+        Ordering::Relaxed,
+    );
+}
+
+#[cfg(test)]
+mod left_out_tests {
+    //! The order in which a submission refreshes a texture, notes its
+    //! uploads and decides on its prelude's ([`Textures`]), played as
+    //! `Host::submit` plays it, with a stand-in for the staging buffer and
+    //! the card: which version of the title's texture each list's draws
+    //! sample.
+    use super::{Staged, Textures, staging_key};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+
+    /// A texture as a submission sees it: the version of it the title's
+    /// memory holds, the one the staging buffer holds (0: none yet), and the
+    /// notes of `crate::texture::Staging`.
+    struct Texture {
+        title: AtomicU32,
+        staged: AtomicU32,
+        dirty: AtomicBool,
+        uploaded: AtomicBool,
+    }
+
+    impl Texture {
+        fn new() -> Arc<Texture> {
+            Arc::new(Texture {
+                title: AtomicU32::new(0),
+                staged: AtomicU32::new(0),
+                dirty: AtomicBool::new(true),
+                uploaded: AtomicBool::new(false),
+            })
+        }
+
+        /// The title writes a new version of the texture's memory.
+        fn written(&self) -> u32 {
+            self.title.fetch_add(1, SeqCst) + 1
+        }
+
+        /// What a list recorded now does (`crate::texture::upload_from`).
+        fn recorded(&self) -> Use {
+            if self.uploaded.load(SeqCst) && !self.dirty.load(SeqCst) {
+                Use::LeftOut
+            } else {
+                Use::Upload
+            }
+        }
+    }
+
+    impl Staged for Texture {
+        fn refresh(&self) {
+            let title = self.title.load(SeqCst);
+            if self.staged.swap(title, SeqCst) != title {
+                self.dirty.store(true, SeqCst);
+            }
+        }
+        fn behind(&self) -> bool {
+            self.dirty.load(SeqCst)
+        }
+        fn landed(&self) {
+            self.uploaded.store(true, SeqCst);
+            self.dirty.store(false, SeqCst);
+        }
+    }
+
+    /// How a list samples the texture: with its upload recorded, or not.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Use {
+        Upload,
+        LeftOut,
+    }
+
+    /// The order a submission is prepared in: textures refreshed in front
+    /// of the steps (`VICTORY_JOIN_PARTS` above 1), and on several threads
+    /// at the next flush (`VICTORY_WIDE_TEXTURES`, on by default).
+    #[derive(Clone, Copy, Debug)]
+    struct Order {
+        front: bool,
+        wide: bool,
+    }
+
+    /// Every order: in front of the steps or not, with wide textures or not.
+    fn orders() -> impl Iterator<Item = Order> {
+        [true, false]
+            .into_iter()
+            .flat_map(|front| [true, false].map(move |wide| Order { front, wide }))
+    }
+
+    /// One submission of `lists` that sample `t`, prepared as `Host::submit`
+    /// prepares it, then run: per list, the version its draws sample, and
+    /// the uploads the preludes add. `host` is what the host copy holds.
+    fn submit(t: &Arc<Texture>, host: &mut u32, lists: &[Use], order: Order) -> (Vec<u32>, usize) {
+        let mut textures = Textures::<Texture>::default();
+        // `Batch::refresh_front`: the textures in front of the steps.
+        if order.front && order.wide && textures.checks(t) {
+            t.refresh();
+        }
+        let (mut copied, mut added) = (Vec::new(), 0);
+        for &used in lists {
+            // `HostList::run_deferred`: the note of the list's upload, then
+            // the texture's refresh (`crate::texture::upload_from`'s steps).
+            if used == Use::Upload {
+                t.landed();
+            }
+            textures.asked(t, order.wide);
+            // `HostList::uploads_left_out`, before the list's prelude.
+            let left = if used == Use::LeftOut {
+                vec![t]
+            } else {
+                Vec::new()
+            };
+            let prelude = textures.left_out(&left, order.wide).contains(&true);
+            if used == Use::Upload {
+                textures.upload_recorded(staging_key(t));
+            }
+            added += usize::from(prelude);
+            copied.push(prelude || used == Use::Upload);
+        }
+        // `Batch::flush`, the submission's last.
+        textures.refresh(order.wide);
+        // On the card, in order: every upload copies what the staging
+        // buffer holds when the submission is sent.
+        let staged = t.staged.load(SeqCst);
+        let sampled = copied
+            .iter()
+            .map(|&copy| {
+                if copy {
+                    *host = staged;
+                }
+                *host
+            })
+            .collect();
+        (sampled, added)
+    }
+
+    /// The title's video decoder writes a ring of frame textures: each is
+    /// sampled once after each write of it. A texture refreshed in front of
+    /// the steps and then noted uploaded by its list was left out by the
+    /// next list that sampled it, which showed the frame the texture held
+    /// before (an older frame of the video, every other time).
+    #[test]
+    fn a_texture_the_title_writes_before_each_use_is_shown_as_written() {
+        for order in orders() {
+            let (t, mut host) = (Texture::new(), 0);
+            for frame in 1..=8 {
+                let version = t.written();
+                let used = t.recorded();
+                let (sampled, _) = submit(&t, &mut host, &[used], order);
+                assert_eq!(sampled, [version], "frame {frame} ({used:?}), {order:?}");
+            }
+        }
+    }
+
+    /// A texture sampled twice between the title's writes: the second list
+    /// leaves it out, and the next write is found only at the submission of
+    /// the list after that, which left it out too.
+    #[test]
+    fn a_change_found_at_submission_is_shown_by_that_submission() {
+        for order in orders() {
+            let (t, mut host) = (Texture::new(), 0);
+            let mut version = 0;
+            for frame in 1..=8 {
+                if frame % 2 == 1 {
+                    version = t.written();
+                }
+                let used = t.recorded();
+                let (sampled, _) = submit(&t, &mut host, &[used], order);
+                assert_eq!(sampled, [version], "frame {frame} ({used:?}), {order:?}");
+            }
+        }
+    }
+
+    /// The texture of a list that leaves it out, unchanged, is not uploaded
+    /// again (`crate::texture::upload_from` left it out for that).
+    #[test]
+    fn an_unchanged_texture_is_not_uploaded_again() {
+        for order in orders() {
+            let (t, mut host) = (Texture::new(), 0);
+            let version = t.written();
+            submit(&t, &mut host, &[t.recorded()], order);
+            submit(&t, &mut host, &[t.recorded()], order);
+            for _ in 0..3 {
+                assert_eq!(t.recorded(), Use::LeftOut, "{order:?}");
+                let (sampled, added) = submit(&t, &mut host, &[Use::LeftOut, Use::LeftOut], order);
+                assert_eq!((sampled, added), (vec![version; 2], 0), "{order:?}");
+            }
+        }
+    }
+
+    /// One upload of a changed texture serves every list after it in the
+    /// submission: a list's own, or the prelude of the first list that
+    /// left it out.
+    #[test]
+    fn one_upload_serves_the_lists_after_it() {
+        for order in orders() {
+            for lists in [
+                [Use::Upload, Use::LeftOut, Use::LeftOut],
+                [Use::LeftOut, Use::LeftOut, Use::Upload],
+            ] {
+                let (t, mut host) = (Texture::new(), 0);
+                t.written();
+                submit(&t, &mut host, &[t.recorded()], order);
+                submit(&t, &mut host, &[t.recorded()], order);
+                let version = t.written();
+                let (sampled, added) = submit(&t, &mut host, &lists, order);
+                let left_first = usize::from(lists[0] == Use::LeftOut);
+                assert_eq!(
+                    (sampled, added),
+                    (vec![version; 3], left_first),
+                    "{lists:?}, {order:?}"
+                );
+            }
+        }
+    }
+
+    /// Without textures refreshed in front, a list's upload is noted before
+    /// the refresh at the next flush: a change that refresh finds is
+    /// uploaded once more by the next list, as before. A list after it that
+    /// leaves the texture out does not bring that refresh forward.
+    #[test]
+    fn behind_the_steps_a_change_is_uploaded_once_more_as_before() {
+        let (front, wide) = (false, true);
+        let order = Order { front, wide };
+        for lists in [&[Use::Upload][..], &[Use::Upload, Use::LeftOut]] {
+            let (t, mut host) = (Texture::new(), 0);
+            let version = t.written();
+            let (sampled, added) = submit(&t, &mut host, lists, order);
+            assert_eq!(
+                (sampled, added),
+                (vec![version; lists.len()], 0),
+                "{lists:?}"
+            );
+            assert_eq!(t.recorded(), Use::Upload, "{lists:?}");
+            submit(&t, &mut host, &[Use::Upload], order);
+            assert_eq!(t.recorded(), Use::LeftOut, "{lists:?}");
+        }
+    }
+
+    /// In front of the steps a list's upload is noted after the refresh:
+    /// the next list leaves the texture out, as before.
+    #[test]
+    fn in_front_of_the_steps_an_upload_is_noted_after_the_refresh_as_before() {
+        let (front, wide) = (true, true);
+        let order = Order { front, wide };
+        let (t, mut host) = (Texture::new(), 0);
+        let version = t.written();
+        let (sampled, added) = submit(&t, &mut host, &[Use::Upload], order);
+        assert_eq!((sampled, added), (vec![version], 0));
+        assert_eq!(t.recorded(), Use::LeftOut);
+    }
+
+    /// A list's texture step refreshes the texture at once without wide
+    /// textures, and at the next flush with them; once per submission until
+    /// the title writes memory.
+    #[test]
+    fn a_texture_step_refreshes_at_once_only_without_wide_textures() {
+        for wide in [false, true] {
+            let t = Texture::new();
+            let mut textures = Textures::<Texture>::default();
+            let version = t.written();
+            textures.asked(&t, wide);
+            assert_eq!(t.staged.load(SeqCst) == version, !wide, "wide {wide}");
+            textures.refresh(wide);
+            assert_eq!(t.staged.load(SeqCst), version, "wide {wide}");
+            let version = t.written();
+            textures.asked(&t, wide);
+            textures.refresh(wide);
+            assert_ne!(t.staged.load(SeqCst), version, "wide {wide}");
+            textures.title_written();
+            textures.asked(&t, wide);
+            textures.refresh(wide);
+            assert_eq!(t.staged.load(SeqCst), version, "wide {wide}");
+        }
+    }
 }
 
 impl Batch {
@@ -8465,7 +8991,7 @@ impl Batch {
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
     fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+        self.textures.checks(staging)
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -8473,7 +8999,7 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
-        self.textures.clear();
+        self.textures.title_written();
     }
 
     /// Before the steps of `runs` ([`refresh_front`]), a new part of the
@@ -8646,18 +9172,7 @@ impl Batch {
 
     /// The textures due are brought up to date.
     fn refresh_textures(&mut self) {
-        if self.due.len() < 2 || !wide_textures() {
-            self.due.drain(..).for_each(|staging| staging.refresh());
-            return;
-        }
-        let _textures = crate::timeline::span("textures brought up to date");
-        // The time counted is the time it took, not the threads' sum.
-        let started = std::time::Instant::now();
-        let before = PREPARING[2].load(Ordering::Relaxed);
-        let due = std::mem::take(&mut self.due);
-        crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
-        let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
-        PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
+        self.textures.refresh(wide_textures());
     }
 
     fn flush(&mut self) {
