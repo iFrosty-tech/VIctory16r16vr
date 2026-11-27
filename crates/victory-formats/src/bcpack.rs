@@ -256,6 +256,19 @@ impl Tables {
 /// the block count. The stream carries no size: bytes after the last one the
 /// lanes need are ignored, a stream that runs out is an error.
 pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    decode_with(bc, src, dst, tables, &mut Vec::new())
+}
+
+/// As [`decode`], with the lanes' records in `records`, cleared and sized for
+/// this call and left as they are after: a caller that decodes often keeps
+/// one and spares an allocation per call. What it held before is never read.
+pub fn decode_with(
+    bc: u8,
+    src: &[u8],
+    dst: &mut [u8],
+    tables: &Tables,
+    records: &mut Vec<u8>,
+) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -274,9 +287,9 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
-    let mut records = vec![0u8; blocks * stride];
+    let records = zeroed(records, blocks * stride);
     let mut next = src.iter().copied();
-    lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
+    lanes(tables, widths, per, blocks, |_| next.next(), records)?;
     let records = records.chunks_exact(stride);
     let out = dst.chunks_exact_mut(block);
     let t = tables;
@@ -288,6 +301,20 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
         6 => bc6(records, out, &t.bc6),
         _ => bc7(records, out, t),
     }
+}
+
+/// `buffer` as `len` zeroed bytes. A buffer too small is replaced, not grown:
+/// nothing is copied, the old one goes before the new one is made, and the
+/// capacity stays the largest `len` asked for.
+fn zeroed(buffer: &mut Vec<u8>, len: usize) -> &mut [u8] {
+    buffer.clear();
+    if buffer.capacity() < len {
+        *buffer = Vec::new();
+        *buffer = vec![0; len];
+    } else {
+        buffer.resize(len, 0);
+    }
+    buffer
 }
 
 // Lanes.
@@ -1533,6 +1560,36 @@ mod tests {
                 assert_eq!(got, records.concat(), "{widths:?} x{per}, {blocks} blocks");
             }
         }
+    }
+
+    /// One records buffer used again, larger, then smaller, then larger still
+    /// and across formats, unpacks what a fresh one does, and keeps the
+    /// capacity of the largest call.
+    #[test]
+    fn a_reused_records_buffer_decodes_as_a_fresh_one() {
+        let t = Tables::parse(&tables()).unwrap();
+        let bc1: &[u8] = &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7];
+        let bc7: &[u8] = &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        let cases: [(u8, &[u8], usize, usize, usize); 5] = [
+            (7, bc7, 2, 16, 1000),
+            (1, bc1, 1, 8, 17),
+            (4, &BC4_LANES, 1, 8, 300),
+            (7, bc7, 2, 16, 2),
+            (7, bc7, 2, 16, 1200),
+        ];
+        let mut records = Vec::new();
+        for (i, (bc, widths, per, block, blocks)) in cases.into_iter().enumerate() {
+            // Shifted per case, so no two cases unpack the same records.
+            let mut these = random_records(widths, per, blocks + i, bc == 7);
+            these.drain(..i);
+            let src = stream(&t, widths, per, &these);
+            let mut fresh = vec![0u8; blocks * block];
+            decode(bc, &src, &mut fresh, &t).unwrap();
+            let mut reused = vec![0u8; blocks * block];
+            decode_with(bc, &src, &mut reused, &t, &mut records).unwrap();
+            assert_eq!(reused, fresh, "BC{bc}, {blocks} blocks");
+        }
+        assert_eq!(records.capacity(), 1200 * 32);
     }
 
     /// Decode throughput on synthetic streams (no game data):

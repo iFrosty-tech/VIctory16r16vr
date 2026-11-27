@@ -21,7 +21,6 @@
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
@@ -628,7 +627,9 @@ fn scheduler() -> Option<&'static Scheduler> {
         })
         .as_ref()?;
     STARTED.call_once(|| {
-        let workers = std::thread::available_parallelism().map_or(4, |n| n.get());
+        let cores = std::thread::available_parallelism().ok().map(|n| n.get());
+        let limited = crate::known_pipelines::limited_host_ram();
+        let workers = workers_for(cores, limited);
         let started = (0..workers)
             .filter(|i| {
                 std::thread::Builder::new()
@@ -637,9 +638,27 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        tracing::info!(workers = started, "dstorage: workers");
+        tracing::info!(workers = started, limited, "dstorage: workers");
     });
     Some(scheduler)
+}
+
+/// The most workers where little RAM limits the budgets
+/// (`known_pipelines::limited_host_ram`), instead of one per logical core (16
+/// on the target PC): each holds a request's source, its inflated bytes and
+/// BCPack's records at once, and keeps its [`Scratch`] between requests.
+/// Fixed, not scaled by cores: the limit is about RAM.
+const LITTLE_RAM_WORKERS: usize = 4;
+
+/// Workers to start: one per logical core (`cores`; 4 when not known), and at
+/// most [`LITTLE_RAM_WORKERS`] where little RAM limits the budgets (`limited`).
+fn workers_for(cores: Option<usize>, limited: bool) -> usize {
+    let workers = cores.unwrap_or(4);
+    if limited {
+        workers.min(LITTLE_RAM_WORKERS)
+    } else {
+        workers
+    }
 }
 
 impl Scheduler {
@@ -773,6 +792,7 @@ pub(crate) mod stream_log {
 
 /// A worker: runs the next read of the most deserving queue.
 fn work(scheduler: &'static Scheduler) {
+    let mut scratch = Scratch::default();
     let mut lanes = scheduler.lock();
     loop {
         let Some(job) = lanes.start() else {
@@ -783,7 +803,8 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
-        let result = execute(&job.request);
+        let result = execute(&job.request, &mut scratch);
+        scratch.trim();
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -1372,8 +1393,61 @@ extern "system" fn close(this: QueueRef) {
     close_lane(unsafe { &*this }.state.id);
 }
 
-/// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+/// A worker's buffers, used again by its next request instead of made and
+/// freed for each: a source read from its file, zlib's output before BCPack
+/// unpacks it, and BCPack's records. Only the worker that owns it uses it,
+/// and only inside [`execute`], so nothing a request borrows from it outlives
+/// the request.
+#[derive(Default)]
+struct Scratch {
+    source: Vec<u8>,
+    packed: Vec<u8>,
+    records: Vec<u8>,
+}
+
+/// The most a worker keeps of each [`Scratch`] buffer between requests. A
+/// buffer up to this is used again, sparing an allocation and its fresh pages;
+/// it holds BCPack's records of a 2048 × 2048 BC7 level (twice the level's 4
+/// MiB). A larger one is let go after its request, as every buffer was before,
+/// so one large request does not pin its memory for the rest of the run: a
+/// worker keeps at most 24 MiB, 96 MiB in all for the [`LITTLE_RAM_WORKERS`]
+/// of a smaller PC.
+const SCRATCH_KEPT: usize = 8 << 20;
+
+impl Scratch {
+    /// After a request: lets go of every buffer [`kept`] does not keep.
+    fn trim(&mut self) {
+        for buffer in [&mut self.source, &mut self.packed, &mut self.records] {
+            if !kept(buffer.capacity()) {
+                *buffer = Vec::new();
+            }
+        }
+    }
+}
+
+/// Whether a [`Scratch`] buffer of `capacity` bytes is kept for the next
+/// request: up to [`SCRATCH_KEPT`].
+fn kept(capacity: usize) -> bool {
+    capacity <= SCRATCH_KEPT
+}
+
+/// `buffer` as `len` zeroed bytes. A buffer too small is replaced, not grown:
+/// nothing is copied, the old one goes before the new one is made, and the
+/// capacity stays the largest `len` asked for ([`SCRATCH_KEPT`] counts it).
+fn zeroed(buffer: &mut Vec<u8>, len: usize) -> &mut [u8] {
+    buffer.clear();
+    if buffer.capacity() < len {
+        *buffer = Vec::new();
+        *buffer = vec![0; len];
+    } else {
+        buffer.resize(len, 0);
+    }
+    buffer
+}
+
+/// Reads, inflates and/or unpacks, and writes one request, in the worker's
+/// `scratch`.
+fn execute(request: &Request, scratch: &mut Scratch) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1406,21 +1480,25 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
-    let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
+    let Scratch {
+        source,
+        packed,
+        records,
+    } = scratch;
+    let source = read_source(request, source).map_err(|hr| fail(hr, "reading the source"))?;
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
-        let mut packed = vec![0; request.intermediate_size as usize];
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
-        packed.truncate(n);
-        Cow::Owned(packed)
+        let n = inflate(source, zeroed(packed, request.intermediate_size as usize))
+            .map_err(|hr| fail(hr, "zlib"))?;
+        &packed[..n]
     } else {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => bcpack::decode_with(bc, source, out, tables, records)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -1519,17 +1597,16 @@ fn load_bcpack_tables() -> Result<Tables, String> {
 }
 
 /// A compressed request's source: borrowed from memory, or read from the
-/// file.
-fn read_source(request: &Request) -> Result<Cow<'static, [u8]>, HRESULT> {
+/// file into `buffer` (the worker's [`Scratch`]).
+fn read_source<'a>(request: &Request, buffer: &'a mut Vec<u8>) -> Result<&'a [u8], HRESULT> {
     let size = request.source_size as usize;
     if request.options & MEMORY_SOURCE != 0 {
         // SAFETY: the title's source holds `size` bytes until completion.
-        let bytes = unsafe { std::slice::from_raw_parts(request.source.cast(), size) };
-        return Ok(Cow::Borrowed(bytes));
+        return Ok(unsafe { std::slice::from_raw_parts(request.source.cast(), size) });
     }
-    let mut bytes = vec![0; size];
-    read_into(request, &mut bytes)?;
-    Ok(Cow::Owned(bytes))
+    let bytes = zeroed(buffer, size);
+    read_into(request, bytes)?;
+    Ok(bytes)
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -2116,7 +2193,7 @@ mod tests {
             protect(PAGE_READWRITE)
         });
         let r = request(0, at as *mut c_void, plain.len(), file, 0, plain.len());
-        assert_eq!(execute(&r), Ok(()));
+        assert_eq!(execute(&r, &mut Scratch::default()), Ok(()));
         assert_ne!(opener.join().unwrap(), 0);
         // SAFETY: as above, all of it readable.
         assert_eq!(unsafe { std::slice::from_raw_parts(at as *const u8, plain.len()) }, plain);
@@ -2378,6 +2455,101 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, bc4_blocks());
+    }
+
+    /// One worker's scratch used again (larger requests, then smaller, then
+    /// larger again; each kind of source) writes what fresh buffers write. A
+    /// source in memory is read where it is, not copied into the scratch.
+    #[test]
+    fn a_reused_scratch_writes_what_fresh_buffers_write() {
+        with_test_tables();
+        // A BCPack stream carries no size: bytes after it only make more to inflate.
+        let mut long = BC4_STREAM.to_vec();
+        long.extend(pattern(200_000));
+        let plain = pattern(300_000);
+        let (long_packed, short_packed) = (compress_zlib(&long), compress_zlib(&BC4_STREAM));
+        let plain_packed = compress_zlib(&plain);
+        let mut contents = Vec::new();
+        let mut place = |bytes: &[u8]| {
+            contents.extend_from_slice(bytes);
+            (contents.len() - bytes.len()) as u64
+        };
+        let at = [
+            place(&long_packed),
+            place(&short_packed),
+            place(&plain_packed),
+            place(&BC4_STREAM),
+        ];
+        let (_dir, file) = file_with(&contents);
+        let none = std::ptr::null_mut();
+        let bc4 = |offset, source: &[u8], intermediate: usize, zlib: u64| {
+            let mut r = request(zlib | 4 << 1, none, 16, file, offset, source.len());
+            r.intermediate_size = intermediate as u32;
+            r
+        };
+        let (size, packed) = (plain.len(), plain_packed.len());
+        let inflated = |source: *const c_void, offset, options| {
+            request(ZLIB | options, none, size, source, offset, packed)
+        };
+        let in_memory = plain_packed.as_ptr().cast();
+        let blocks = bc4_blocks();
+        let cases: [(Request, &[u8]); 6] = [
+            (bc4(at[0], &long_packed, long.len(), ZLIB), &blocks),
+            (bc4(at[1], &short_packed, BC4_STREAM.len(), ZLIB), &blocks),
+            (inflated(file, at[2], 0), &plain),
+            (bc4(at[3], &BC4_STREAM, 0, 0), &blocks),
+            (inflated(in_memory, 0, MEMORY_SOURCE), &plain),
+            (bc4(at[0], &long_packed, long.len(), ZLIB), &blocks),
+        ];
+        let run = |mut r: Request, scratch: &mut Scratch| {
+            let mut out = vec![0u8; r.destination_size as usize];
+            r.destination = out.as_mut_ptr().cast();
+            assert_eq!(execute(&r, scratch), Ok(()));
+            scratch.trim();
+            out
+        };
+        let mut scratch = Scratch::default();
+        for (i, (r, want)) in cases.into_iter().enumerate() {
+            let read_before = scratch.source.len();
+            let reused = run(r, &mut scratch);
+            assert!(reused == want, "case {i}");
+            assert!(reused == run(r, &mut Scratch::default()), "case {i}");
+            if r.options & MEMORY_SOURCE != 0 {
+                assert_eq!(scratch.source.len(), read_before, "case {i}: copied");
+            }
+        }
+    }
+
+    #[test]
+    fn scratch_above_8_mib_is_let_go_after_its_request() {
+        assert!(kept(0));
+        assert!(kept(SCRATCH_KEPT));
+        assert!(!kept(SCRATCH_KEPT + 1));
+        let mut scratch = Scratch {
+            source: Vec::with_capacity(SCRATCH_KEPT + 1),
+            packed: Vec::with_capacity(SCRATCH_KEPT),
+            records: Vec::with_capacity(4096),
+        };
+        scratch.trim();
+        assert_eq!(scratch.source.capacity(), 0);
+        assert_eq!(scratch.packed.capacity(), SCRATCH_KEPT);
+        assert_eq!(scratch.records.capacity(), 4096);
+    }
+
+    #[test]
+    fn little_ram_starts_at_most_4_dstorage_workers() {
+        assert_eq!(workers_for(Some(16), true), 4);
+        assert_eq!(workers_for(Some(32), true), 4);
+        assert_eq!(workers_for(None, true), 4);
+    }
+
+    #[test]
+    fn enough_ram_keeps_one_dstorage_worker_per_core() {
+        assert_eq!(workers_for(Some(16), false), 16);
+        assert_eq!(workers_for(Some(1), false), 1);
+        assert_eq!(workers_for(None, false), 4);
+        // Fewer cores than the limit: one per core, as before.
+        assert_eq!(workers_for(Some(2), true), 2);
     }
 
     #[test]

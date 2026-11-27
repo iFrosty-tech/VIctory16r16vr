@@ -53,7 +53,15 @@ the logical cores (10 on 16 threads), besides the 2 that make passes over the
 screen; a quarter of them (so 1) may make the slow ones no draw has asked
 for yet. `VICTORY_PIPELINE_WORKERS` still sets any number, and with it the
 slow ones keep a larger PC's quarter
-(`crates/victory-gpu/src/pipeline/make.rs`, `worker_count`).
+(`crates/victory-gpu/src/pipeline/make.rs`, `worker_count`). DirectStorage
+starts at most 4 workers instead of one per logical core (16 on a 16-thread
+PC) (`crates/victory-hle/src/modules/dstorage.rs`, `workers_for`). On every PC,
+each of its workers keeps the buffers it reads, inflates and unpacks a request
+into for its next request instead of making new ones; a buffer over 8 MiB is
+let go after its request, so a worker keeps at most 24 MiB (`Scratch`). The
+`dstorage: workers` line at start gives the count and `limited`; the debug
+line `dstorage: last … s` gives `busy_workers` and `bcpack_workers`: values
+near 4 mean streaming waits on the workers.
 The bury lag stays 64 and the spare scratch 1 GiB: both guard against device
 losses. Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number
