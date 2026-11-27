@@ -579,22 +579,76 @@ fn window_own_for(size: u64) -> Option<ID3D12Resource> {
 }
 
 /// The most bytes of windows outside buffers that lie in the card's memory
-/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; 0, the
-/// default, none): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no CPU's side, no
-/// copy to send and no list of changes, unlike [`window_card_most`]. The CPU
-/// only writes them, as no shader is declared to write a window; if one were,
-/// its snapshot and compare would read through the bus, right but slow. In a
+/// and are filled by the CPU through the bus (`VICTORY_WINDOWS_BAR_MB`; by
+/// default none, but see below): one buffer (`D3D12_HEAP_TYPE_GPU_UPLOAD`), no
+/// CPU's side, no copy to send and no list of changes, unlike
+/// [`window_card_most`]. The CPU only writes them, as no shader was declared
+/// to write a window in the runs measured; if one is, its snapshot and
+/// compare read through the bus, right but slow. In a
 /// captured frame the lists take 26 ms of the card instead of 29, the frame 32
 /// instead of 36; filling them costs the CPU what it did.
 ///
 /// Windows go there while a fifth of the card's budget is free, as with
 /// [`window_room_for`], which this comes before.
+///
+/// Where little RAM limits the budgets and the card's memory can be mapped
+/// (a resizable BAR), the default is [`LITTLE_RAM_MAPPED_WINDOWS`] (T6.2 of
+/// the 16 GB plan). With it on, run 11 had 1.6 GB less of the PC's memory
+/// shared with the card than run 10 at the same point of loading. Where these
+/// refuse a window, it goes to the card alone ([`window_card_only`]) as
+/// before.
 fn window_mapped_most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_WINDOWS_BAR_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0) << 20
+        let asked =
+            std::env::var_os("VICTORY_WINDOWS_BAR_MB").map(|v| v.to_string_lossy().into_owned());
+        let card_asked =
+            std::env::var_os("VICTORY_CARD_WINDOWS_MB").map(|v| v.to_string_lossy().into_owned());
+        let limited = crate::residency::limited_host_ram();
+        let own = crate::host::sends_own();
+        let supported = host().is_some_and(crate::host::Host::mapped_card_memory);
+        let most = window_mapped_most_for(
+            asked.as_deref(),
+            card_asked.as_deref(),
+            limited,
+            own,
+            supported,
+        );
+        tracing::info!(
+            windows_bar_mb = most >> 20,
+            supported,
+            limited,
+            "windows of title memory in card memory the CPU maps (VICTORY_WINDOWS_BAR_MB)"
+        );
+        most
     })
 }
+
+/// `VICTORY_WINDOWS_BAR_MB` (`asked`, when set) as [`window_mapped_most`]'s
+/// bytes. Set, the MiB it names (`0`, or what is no number: none); unset,
+/// [`LITTLE_RAM_MAPPED_WINDOWS`] where little RAM limits the budgets
+/// (`limited`), the card's memory can be mapped (`supported`), a
+/// submission's sends are its own (`own`) and `VICTORY_CARD_WINDOWS_MB` is
+/// not set (`card_asked`), else none: those two switches keep the windows
+/// they named, as for [`window_cards_for`].
+fn window_mapped_most_for(
+    asked: Option<&str>,
+    card_asked: Option<&str>,
+    limited: bool,
+    own: bool,
+    supported: bool,
+) -> u64 {
+    match asked {
+        Some(mb) => mb.trim().parse::<u64>().unwrap_or(0) << 20,
+        None if limited && supported && own && card_asked.is_none() => LITTLE_RAM_MAPPED_WINDOWS,
+        None => 0,
+    }
+}
+
+/// [`window_mapped_most`] where little RAM limits the budgets, the card's
+/// memory can be mapped and `VICTORY_WINDOWS_BAR_MB` is not set: run 11's
+/// value, with the card at 82 % of its budget at the reset.
+const LITTLE_RAM_MAPPED_WINDOWS: u64 = 2048 << 20;
 
 /// Bytes alive of windows in card memory the CPU maps.
 static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -6579,10 +6633,67 @@ pub(crate) fn exact_line(frames: f64) {
 mod window_tests {
     use super::{
         WINDOW, budget_for, cover, default_card_limits_mb, grid, holder, longest_tail,
-        resolve_card_limits, tail_of, tails_for, window_cards_for, window_of, window_victims,
+        resolve_card_limits, tail_of, tails_for, window_cards_for, window_mapped_most_for,
+        window_of, window_victims,
     };
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn little_ram_puts_windows_in_card_memory_the_cpu_maps_up_to_2048_mib() {
+        assert_eq!(
+            window_mapped_most_for(None, None, true, true, true),
+            2048 * MIB
+        );
+    }
+
+    #[test]
+    fn windows_stay_out_of_card_memory_the_cpu_maps_without_little_ram_or_the_heap() {
+        assert_eq!(window_mapped_most_for(None, None, false, true, true), 0);
+        assert_eq!(window_mapped_most_for(None, None, true, true, false), 0);
+        assert_eq!(window_mapped_most_for(None, None, false, true, false), 0);
+    }
+
+    #[test]
+    fn a_set_card_windows_switch_or_sends_from_ram_keep_windows_out_of_card_memory_the_cpu_maps() {
+        // `VICTORY_CARD_WINDOWS_MB` keeps its two-sided meaning and
+        // `VICTORY_SEND_OWN=0` its windows in RAM, as on a larger PC.
+        assert_eq!(
+            window_mapped_most_for(None, Some("512"), true, true, true),
+            0
+        );
+        assert_eq!(window_mapped_most_for(None, Some("0"), true, true, true), 0);
+        assert_eq!(window_mapped_most_for(None, None, true, false, true), 0);
+        // A set `VICTORY_WINDOWS_BAR_MB` wins over both.
+        assert_eq!(
+            window_mapped_most_for(Some("64"), Some("512"), true, false, true),
+            64 * MIB
+        );
+    }
+
+    #[test]
+    fn a_set_windows_bar_switch_wins_on_any_pc() {
+        for limited in [false, true] {
+            for supported in [false, true] {
+                assert_eq!(
+                    window_mapped_most_for(Some("512"), None, limited, true, supported),
+                    512 * MIB
+                );
+                assert_eq!(
+                    window_mapped_most_for(Some(" 64 "), None, limited, true, supported),
+                    64 * MIB
+                );
+                assert_eq!(
+                    window_mapped_most_for(Some("0"), None, limited, true, supported),
+                    0
+                );
+                assert_eq!(
+                    window_mapped_most_for(Some("lots"), None, limited, true, supported),
+                    0
+                );
+            }
+        }
+    }
 
     #[test]
     fn little_ram_puts_windows_on_the_card_alone_up_to_2048_mib() {
@@ -6835,8 +6946,8 @@ mod window_tests {
 #[cfg(test)]
 mod card_only_tests {
     use super::{
-        Shadow, WINDOW_CARD_BYTES, find, find_made, made_here, window_card_most, window_card_only,
-        windows_own,
+        Shadow, WINDOW_CARD_BYTES, WINDOW_MAPPED_BYTES, find, find_made, made_here,
+        window_card_most, window_card_only, window_mapped_most, windows_own,
     };
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
@@ -6865,6 +6976,22 @@ mod card_only_tests {
         };
         assert!(!at.is_null());
         (at as usize).next_multiple_of(CELL) as u64
+    }
+
+    /// `make` with card memory the CPU maps taken, so that windows go where
+    /// they go without it (T6.2 puts them there first): past the most by more
+    /// than the windows other tests may let go meanwhile; none without a most.
+    fn unmapped<T>(make: impl FnOnce() -> T) -> T {
+        let most = window_mapped_most();
+        let pad = if most == 0 {
+            0
+        } else {
+            most.saturating_sub(WINDOW_MAPPED_BYTES.load(Ordering::Relaxed)) + (1 << 30)
+        };
+        WINDOW_MAPPED_BYTES.fetch_add(pad, Ordering::Relaxed);
+        let out = make();
+        WINDOW_MAPPED_BYTES.fetch_sub(pad, Ordering::Relaxed);
+        out
     }
 
     /// What `make` made, and the bytes the calling thread noted for the heap
@@ -6923,7 +7050,7 @@ mod card_only_tests {
             find_made(a, 0x10000).is_none(),
             "a slot's window is not there before"
         );
-        let (window, spent) = made(|| find(a, 0x10000));
+        let (window, spent) = unmapped(|| made(|| find(a, 0x10000)));
         let window = window.expect("a window");
         if window_card_only() {
             assert!(window.card_only(), "on the card alone");
@@ -6937,7 +7064,7 @@ mod card_only_tests {
             "the first window spent the budget: {spent:#x}"
         );
         assert!(
-            find_made(b, 0x10000).is_none(),
+            unmapped(|| find_made(b, 0x10000)).is_none(),
             "so the next slot's new window is held back"
         );
     }
@@ -6954,6 +7081,15 @@ mod card_only_tests {
         let (window, took) = made(|| find(at + 0x1000, 0x10000));
         let window = window.expect("a window");
         assert_eq!(window.span().0, at, "on its grid line");
+        let mapped = window_mapped_most() > 0
+            && crate::host::host().is_some_and(crate::host::Host::mapped_card_memory);
+        if mapped {
+            // T6.2: filled by the CPU through the bus, with no RAM side and
+            // nothing sent up, so nothing for the heap pass's budget.
+            assert!(window.mapped, "in card memory the CPU maps");
+            assert_eq!(took, 0, "no RAM made");
+            return;
+        }
         assert_eq!(
             took,
             window.span().1,
@@ -6995,7 +7131,7 @@ mod card_only_tests {
             most.saturating_sub(WINDOW_CARD_BYTES.load(Ordering::Relaxed)) + (1 << 30)
         };
         WINDOW_CARD_BYTES.fetch_add(pad, Ordering::Relaxed);
-        let (window, took) = made(|| find(at + 0x1000, 0x10000));
+        let (window, took) = unmapped(|| made(|| find(at + 0x1000, 0x10000)));
         WINDOW_CARD_BYTES.fetch_sub(pad, Ordering::Relaxed);
         let window = window.expect("a window");
         assert!(!window.carded(), "no card side");

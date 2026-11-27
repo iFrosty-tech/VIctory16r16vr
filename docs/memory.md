@@ -81,6 +81,18 @@ other window. `VICTORY_CARD_WINDOWS_MB=<n>`
 keeps the meaning it had on any PC: up to `n` MiB of windows on the card, each
 with its RAM side too, and `0` none. With `VICTORY_SEND_OWN=0` windows stay in
 RAM as on a larger PC.
+Where the CPU can map the card's memory (a resizable BAR: the
+`card memory the CPU maps` line says `supported=true`), windows go first to
+card memory the CPU maps, up to 2048 MiB of them, while a fifth of the card's
+budget is free (`crates/victory-gpu/src/shadow.rs`, `window_mapped_most`).
+The CPU fills them through the bus: there is no RAM side and nothing to send,
+so they do not count against the heap pass's budget and are not held back
+while a place loads. A window these refuse goes to the card alone, as above. The
+`windows of title memory in card memory the CPU maps` line gives the MiB,
+`supported` and `limited` when the first window is made.
+Not with `VICTORY_CARD_WINDOWS_MB` set or `VICTORY_SEND_OWN=0`, whose windows
+stay as said above. `VICTORY_WINDOWS_BAR_MB=<n>` sets `n` MiB on any PC, and
+`0` none.
 Pipelines are made by at most 4 workers instead of two thirds of
 the logical cores (10 on 16 threads), besides the 2 that make passes over the
 screen; a quarter of them (so 1) may make the slow ones no draw has asked
@@ -187,6 +199,7 @@ the highest value seen for the process figures.
 | `host RAM budgets: ` | Once, at first use, early in the run: whether the budgets of a smaller PC apply (`limited`), and the PC's RAM. |
 | `card memory the CPU maps` | Once, when the device is made, right before the `video memory as the system counts it, when the device is made` line (the PC's memory shared with the card: its budget): whether the CPU can map the card's memory (a resizable BAR, with a system and driver that offer it), which `VICTORY_WINDOWS_BAR_MB` and `VICTORY_SEND_BAR=1` need. |
 | `windows of title memory in the card's memory` | Once, at the first window: the most MiB of windows on the card (`card_windows_mb`), whether they have no RAM side (`card_only`), and `limited`. |
+| `windows of title memory in card memory the CPU maps` | Once, at the first window: the most MiB of windows in card memory the CPU maps (`windows_bar_mb`), whether the card's memory can be mapped (`supported`), and `limited`. |
 | `memory: ` | Private bytes, how much of it is in physical memory (the working set), and what the PC has free and left to commit. Then the host copies of title memory alive and, of them, the windows outside buffers; then the *windows outside buffers on the card alone, with no RAM side*, which are counted in neither of those. |
 | `video memory as the system counts it, with the memory line` | The card's own memory and *the PC's shared with the card*: its budget and how much is in use. On a 16 GB PC this budget is about half the RAM. |
 | `memory map (` | Committed bytes by kind and how much of each is in physical memory. |
