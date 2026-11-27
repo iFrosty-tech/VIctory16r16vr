@@ -498,9 +498,11 @@ fn workers() -> bool {
 /// The most pipelines waiting at once since the workers last ran out.
 static PEAK: AtomicU64 = AtomicU64::new(0);
 
-/// The workers ran out of work: logged after a batch of 10 or more, and
-/// the cache saved (at most every 20 s; where little RAM limits the
-/// budgets, only here and at the end of the run, `library::saves`).
+/// The workers ran out of work: logged after a batch of 10 or more, the
+/// shaders' host code let go where little RAM limits the budgets (and a
+/// shader cache holds it, `lets_dxil_go`), and the cache saved (at most
+/// every 20 s; where little RAM limits the budgets, only here and at the
+/// end of the run, `library::saves`).
 fn drained() {
     use super::library::{EARLY, LOADED, MADE};
     if PEAK.swap(0, Ordering::Relaxed) >= 10 {
@@ -511,6 +513,7 @@ fn drained() {
             "host pipelines all made"
         );
     }
+    super::workers_drained();
     super::library::save(super::library::SaveAt::Drained);
 }
 

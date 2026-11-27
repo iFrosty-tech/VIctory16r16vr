@@ -81,11 +81,14 @@ impl std::fmt::Debug for Shader {
 static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
-/// kept and the bytes of their host code. None of them is ever let go.
+/// kept and the bytes of their host code held now. Containers and
+/// translations are never let go; the host code is after the pipeline
+/// workers drain where [`lets_dxil_go`], and counted again when read back.
 static KEPT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// What the shader table and the pipeline library keep in memory:
-/// containers and their bytes, translations and their bytes, the bytes of
+/// containers and their bytes, translations and the bytes of their host
+/// code held now ([`KEPT`]), the bytes of
 /// the library's file (kept whole while the library lives) and what its
 /// last save wrote.
 #[cfg(windows)]
@@ -131,6 +134,8 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
+    /// Its `dxil` is empty: the host code is in [`Translated::dxil`], and is
+    /// read through [`Shader::dxil`].
     pub(crate) host: victory_shader::emit::HostShader,
     /// A compute program's threads in a group.
     pub(crate) threads: Option<[u32; 3]>,
@@ -144,6 +149,28 @@ pub(crate) struct Translated {
     /// Whether it stores through a view it picks from the heap by an index,
     /// once asked (`crate::picked`).
     pub(crate) picks: std::sync::atomic::AtomicU8,
+    /// The host code (`host.dxil`, moved here): `None` once a drain let it
+    /// go ([`lets_dxil_go`]), until it is read back. Apart from the rest
+    /// because the translation sits behind a `OnceLock`.
+    dxil: Mutex<Option<Arc<[u8]>>>,
+}
+
+/// `host` without its host code, and that code held as [`Translated::dxil`]
+/// holds it.
+#[cfg(windows)]
+fn held_apart(
+    mut host: victory_shader::emit::HostShader,
+) -> (victory_shader::emit::HostShader, Mutex<Option<Arc<[u8]>>>) {
+    let dxil = std::mem::take(&mut host.dxil);
+    (host, Mutex::new(Some(dxil.into())))
+}
+
+#[cfg(windows)]
+impl Translated {
+    /// Its host code, if it is held now.
+    fn held_dxil(&self) -> Option<Arc<[u8]>> {
+        self.dxil.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
 }
 
 #[cfg(windows)]
@@ -164,13 +191,14 @@ impl Shader {
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
                     let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
-                    if let Ok(t) = &done {
-                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
+                    if let Some(dxil) = done.as_ref().ok().and_then(Translated::held_dxil) {
+                        let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &dxil[..]);
                     }
                 }
                 if let Ok(t) = &done {
+                    let bytes = t.held_dxil().map_or(0, |d| d.len() as u64);
                     KEPT[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    KEPT[3].fetch_add(t.host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                    KEPT[3].fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                 }
                 match &done {
                     Ok(t) => tracing::info!(
@@ -190,6 +218,119 @@ impl Shader {
                 done.ok()
             })
             .as_ref()
+    }
+
+    /// The host code of its translation; `None` if it does not translate.
+    /// After a drain let it go ([`lets_dxil_go`]) it is read back from the
+    /// shader cache (translated again from the container where the cache
+    /// does not give it back) and held again. The bytes live as long as the
+    /// returned `Arc`, whatever a drain does meanwhile: a pipeline being made
+    /// holds them until it is made.
+    pub(crate) fn dxil(&self) -> Option<Arc<[u8]>> {
+        self.dxil_with(crate::shader_cache::host_shader_again)
+    }
+
+    /// [`Shader::dxil`], reading back with `again`. A translation that comes
+    /// back unlike the one made at first (other bindings) gives no host code:
+    /// the bindings kept would not be its own.
+    fn dxil_with(
+        &self,
+        again: impl FnOnce(&[u8]) -> Result<victory_shader::emit::HostShader, String>,
+    ) -> Option<Arc<[u8]>> {
+        let t = self.translated()?;
+        // Held while it is read back: a second reader waits for the first
+        // one's bytes, and a drain leaves the shader alone (`let_go_dxil`).
+        let mut held = t.dxil.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(dxil) = &*held {
+            return Some(dxil.clone());
+        }
+        let _reading = crate::timeline::span("pipeline: read a shader's host code back");
+        static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let say = || SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20;
+        let mut back = match again(&self.container) {
+            Ok(back) => back,
+            Err(e) => {
+                if say() {
+                    tracing::warn!(
+                        stage = self.stage,
+                        hash = %self.hash,
+                        error = %e,
+                        "a shader's host code was let go and does not translate again; its pipelines get none"
+                    );
+                }
+                return None;
+            }
+        };
+        let dxil: Arc<[u8]> = std::mem::take(&mut back.dxil).into();
+        if back != t.host {
+            if say() {
+                tracing::warn!(
+                    stage = self.stage,
+                    hash = %self.hash,
+                    "a shader's host code read back belongs to another translation; its pipelines get none"
+                );
+            }
+            return None;
+        }
+        KEPT[3].fetch_add(dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        *held = Some(dxil.clone());
+        Some(dxil)
+    }
+
+    /// Lets its host code go, unless it is being read back now; the bytes
+    /// let go (0: none held). Readers that hold the bytes keep them.
+    fn let_go_dxil(&self) -> u64 {
+        let Some(Some(t)) = self.translated.get() else {
+            return 0;
+        };
+        let mut held = match t.dxil.try_lock() {
+            Ok(held) => held,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return 0,
+        };
+        let bytes = held.take().map_or(0, |d| d.len() as u64);
+        KEPT[3].fetch_sub(bytes, std::sync::atomic::Ordering::Relaxed);
+        bytes
+    }
+}
+
+/// Whether the pipeline workers' drain lets the host code of translations
+/// go: where little RAM limits the budgets (`limited`,
+/// `residency::limited_host_ram`) and a shader cache folder holds it to
+/// read back from (`cache`, `shader_cache::on`). A new pipeline of those
+/// shaders (a new graphics state) reads it back ([`Shader::dxil`]).
+#[cfg(windows)]
+fn lets_dxil_go(limited: bool, cache: bool) -> bool {
+    limited && cache
+}
+
+/// Lets the host code of every translation in `shaders` go where
+/// [`lets_dxil_go`] (`shaders` is not asked otherwise); the bytes let go.
+#[cfg(windows)]
+fn let_dxil_go_of(limited: bool, cache: bool, shaders: impl FnOnce() -> Vec<Arc<Shader>>) -> u64 {
+    if !lets_dxil_go(limited, cache) {
+        return 0;
+    }
+    shaders().iter().map(|s| s.let_go_dxil()).sum()
+}
+
+/// The pipeline workers ran out of work (`make::drained`): lets the host
+/// code of the translations go where [`lets_dxil_go`].
+#[cfg(windows)]
+fn workers_drained() {
+    let all = || {
+        let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+        shaders.iter().flat_map(|s| s.values().cloned()).collect()
+    };
+    let bytes = let_dxil_go_of(
+        crate::residency::limited_host_ram(),
+        crate::shader_cache::on(),
+        all,
+    );
+    if bytes > 0 {
+        crate::host::trail(|| {
+            format!("pipeline workers drained: the host code of shaders let go ({bytes} bytes)")
+        });
     }
 }
 
@@ -214,7 +355,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         Some(part) => victory_shader::native_programs(part.data).map_err(|e| e.to_string())?,
         None => Vec::new(),
     };
-    let host = crate::shader_cache::host_shader(container)?;
+    let (host, dxil) = held_apart(crate::shader_cache::host_shader(container)?);
     let stores = programs.is_empty() || programs.iter().any(stores);
     let threads = programs.iter().find_map(|p| match &p.io {
         victory_shader::native::StageIo::Cs(cs) if cs.threads.iter().all(|&n| n > 0) => Some(cs.threads),
@@ -240,6 +381,7 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
         stores,
         stores_by_address,
         picks: Default::default(),
+        dxil,
     })
 }
 
@@ -814,6 +956,153 @@ mod tests {
 
     use super::*;
     use crate::object::{S_OK, slot};
+
+    /// A translated host shader whose host code is `dxil`.
+    #[cfg(windows)]
+    fn host_code(dxil: &[u8]) -> victory_shader::emit::HostShader {
+        victory_shader::emit::HostShader {
+            stage: victory_shader::HwStage::Ps,
+            dxil: dxil.to_vec(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: vec![1],
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+        }
+    }
+
+    /// A shader of `container` translated into `host`, held as a
+    /// translation holds it.
+    #[cfg(windows)]
+    fn translated_shader(container: &[u8], host: victory_shader::emit::HostShader) -> Arc<Shader> {
+        KEPT[3].fetch_add(host.dxil.len() as u64, std::sync::atomic::Ordering::Relaxed);
+        let (host, dxil) = held_apart(host);
+        let translated = OnceLock::new();
+        let _ = translated.set(Some(Translated {
+            tables: crate::draw::TablePlan::new(&[], &host.root_indexed_views),
+            host,
+            threads: None,
+            used: Vec::new(),
+            stores: false,
+            stores_by_address: false,
+            picks: Default::default(),
+            dxil,
+        }));
+        Arc::new(Shader {
+            stage: "pixel",
+            hash: "0123456789abcdef".into(),
+            container: container.to_vec(),
+            ambient: None,
+            probe: None,
+            translated,
+        })
+    }
+
+    /// A read back where none is expected.
+    #[cfg(windows)]
+    fn not_again(_: &[u8]) -> Result<victory_shader::emit::HostShader, String> {
+        panic!("the host code was read back while it was held")
+    }
+
+    /// Where little RAM limits the budgets and a shader cache folder holds
+    /// the translations, a drain lets the host code go. A reader that holds
+    /// it keeps its bytes; the next one gets the same bytes back from the
+    /// cache, not translated again, and they are held from then on.
+    #[cfg(windows)]
+    #[test]
+    fn little_ram_lets_host_code_go_at_a_drain_and_reads_it_back_from_the_shader_cache() {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        let dir = tempfile::tempdir().unwrap();
+        let cache = victory_pipeline::Cache::open(dir.path()).unwrap();
+        let (build, container) = ([4u8; 32], b"a container whose host code goes".as_slice());
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Relaxed);
+            Ok(host_code(b"the host code"))
+        };
+        let first = crate::shader_cache::again(Some(&cache), &build, container, translate).unwrap();
+        let s = translated_shader(container, first);
+        let reading = s.dxil_with(not_again).unwrap();
+
+        assert!(lets_dxil_go(true, true));
+        assert_eq!(let_dxil_go_of(true, true, || vec![s.clone()]), 13);
+        assert_eq!(&reading[..], b"the host code", "a reader keeps its bytes");
+        let again = |c: &[u8]| crate::shader_cache::again(Some(&cache), &build, c, translate);
+        let back = s.dxil_with(again).unwrap();
+        assert_eq!(&back[..], b"the host code");
+        assert_eq!(
+            runs.load(Relaxed),
+            1,
+            "read back from the cache, not translated again"
+        );
+        assert!(
+            Arc::ptr_eq(&back, &s.dxil_with(not_again).unwrap()),
+            "held again"
+        );
+    }
+
+    /// With no shader cache folder to read it back from, or where RAM does
+    /// not limit the budgets (as before), a drain keeps the host code and
+    /// does not look at the shaders.
+    #[cfg(windows)]
+    #[test]
+    fn a_drain_keeps_host_code_without_a_shader_cache_or_where_ram_is_not_limited() {
+        let s = translated_shader(b"a kept container", host_code(b"kept code"));
+        let not_asked = || -> Vec<Arc<Shader>> { panic!("the shaders were looked at") };
+        for (limited, cache) in [(true, false), (false, true), (false, false)] {
+            assert!(!lets_dxil_go(limited, cache), "{limited} {cache}");
+            assert_eq!(let_dxil_go_of(limited, cache, not_asked), 0);
+        }
+        assert_eq!(&s.dxil_with(not_again).unwrap()[..], b"kept code");
+    }
+
+    /// Host code that does not come back gives none, never another
+    /// translation's: a read back that fails (the cache already translates
+    /// again where its entry does not read back), or one whose bindings
+    /// differ from those kept. A later read back that matches is held.
+    #[cfg(windows)]
+    #[test]
+    fn host_code_read_back_unlike_the_first_translation_gives_none() {
+        let s = translated_shader(b"a container read back", host_code(b"code"));
+        assert_eq!(s.let_go_dxil(), 4);
+        assert_eq!(s.let_go_dxil(), 0, "nothing left to let go");
+        let mut other = host_code(b"code");
+        other.root_cbvs = vec![2];
+        assert!(s.dxil_with(|_| Ok(other)).is_none());
+        assert!(s.dxil_with(|_| Err("does not translate".into())).is_none());
+        assert_eq!(
+            &s.dxil_with(|_| Ok(host_code(b"code"))).unwrap()[..],
+            b"code"
+        );
+        assert_eq!(&s.dxil_with(not_again).unwrap()[..], b"code");
+    }
+
+    /// Readers on several threads while drains let the host code go, as a
+    /// worker making a pipeline does while another drains: every reader
+    /// gets the bytes, held or read back.
+    #[cfg(windows)]
+    #[test]
+    fn readers_never_miss_host_code_that_drains_let_go() {
+        let s = translated_shader(b"a raced container", host_code(b"raced code"));
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..2000 {
+                        let dxil = s.dxil_with(|_| Ok(host_code(b"raced code")));
+                        assert_eq!(dxil.as_deref(), Some(&b"raced code"[..]));
+                    }
+                });
+            }
+            scope.spawn(|| {
+                for _ in 0..2000 {
+                    s.let_go_dxil();
+                    std::thread::yield_now();
+                }
+            });
+        });
+    }
 
     fn shaders(p: This) -> Vec<(&'static str, Vec<u8>)> {
         pipeline(p)

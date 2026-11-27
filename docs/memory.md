@@ -105,7 +105,14 @@ pipeline while others wait: a loading burst wrote it every 20 s
 (`crates/victory-gpu/src/pipeline/library.rs`, `saves`; the
 `host pipeline library saved` lines say when). Pipelines made since the last
 save are lost if the run ends without another, as at a device loss, which
-does not save; the driver's own cache still holds them. DirectStorage
+does not save; the driver's own cache still holds them. When the workers run
+out of work, the host code (DXIL) of every translated shader is let go if a
+shader cache folder holds the translations; a new pipeline of such a shader
+(a new graphics state) reads it back from there, or translates it again if
+its entry does not read back (`crates/victory-gpu/src/pipeline.rs`,
+`lets_dxil_go`). With no shader cache folder it is kept, as on a larger PC.
+The MB of translations on the `memory kept beside the lines below` line is the
+host code held at that moment. DirectStorage
 starts at most 4 workers instead of one per logical core (16 on a 16-thread
 PC) (`crates/victory-hle/src/modules/dstorage.rs`, `workers_for`). On every PC,
 each of its workers keeps the buffers it reads, inflates and unpacks a request

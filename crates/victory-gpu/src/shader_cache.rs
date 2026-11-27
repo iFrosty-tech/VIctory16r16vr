@@ -67,6 +67,13 @@ pub fn use_shader_cache(dir: PathBuf) {
     }
 }
 
+/// Whether translations are kept on disk: a cache folder was given and
+/// opened, so a translation's host code can be read back
+/// ([`host_shader_again`]).
+pub(crate) fn on() -> bool {
+    CACHE.get().is_some()
+}
+
 /// Shaders found in the cache and translated since the start.
 pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
@@ -174,6 +181,36 @@ pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
     }
 }
 
+/// The translation of `container` once more, for its host code, which was
+/// let go after the pipeline workers drained (`crate::pipeline`): read back
+/// from the cache; translated again where its entry does not read back, or
+/// where there is no cache. Not counted as a hit or a miss: its first
+/// translation was.
+pub(crate) fn host_shader_again(container: &[u8]) -> Result<HostShader, String> {
+    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    again(CACHE.get(), &build(), container, translate)
+}
+
+/// [`host_shader_again`] with the cache, the build and the translator given.
+/// An entry of an earlier build of the translator is served as it is: it is
+/// what the first translation gave, unless that one translated it again.
+/// Where the cache fails (an entry that is not there cannot be written),
+/// the container is translated here.
+pub(crate) fn again(
+    cache: Option<&Cache>,
+    build: &[u8; 32],
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+) -> Result<HostShader, String> {
+    let Some(cache) = cache else {
+        return translate(container);
+    };
+    fetch(cache, build, SOURCE, container, &translate, false, false).or_else(|e| {
+        tracing::debug!(error = %e, "shader cache entry not read back; translating again");
+        translate(container)
+    })
+}
+
 /// The cache entry's converter: the build and the container in, the
 /// encoded translation out. `ran` tells a miss from a hit.
 struct Translate<'a, F> {
@@ -219,6 +256,20 @@ fn cached_by(
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
     refresh: bool,
 ) -> Result<HostShader, String> {
+    fetch(cache, build, source, container, translate, refresh, true)
+}
+
+/// [`cached_by`]; `counted`: hits, misses and entries of an earlier build
+/// are counted ([`counts`], [`stale_counts`]).
+fn fetch(
+    cache: &Cache,
+    build: &[u8; 32],
+    source: &str,
+    container: &[u8],
+    translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
+    refresh: bool,
+    counted: bool,
+) -> Result<HostShader, String> {
     let input = [&build[..], container].concat();
     let converter = Translate {
         translate,
@@ -233,7 +284,9 @@ fn cached_by(
         if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
-                STALE.fetch_add(1, Ordering::Relaxed);
+                if counted {
+                    STALE.fetch_add(1, Ordering::Relaxed);
+                }
                 if refresh && old.is_none() {
                     // Translated again in its place; what came out before
                     // is what the new one is compared with.
@@ -258,14 +311,18 @@ fn cached_by(
             } else {
                 (&HITS, "from the cache")
             };
-            counter.fetch_add(1, Ordering::Relaxed);
+            if counted {
+                counter.fetch_add(1, Ordering::Relaxed);
+            }
             tracing::debug!(path = %path.display(), "shader {what}");
             return Ok(shader);
         }
         tracing::debug!(path = %path.display(), "unreadable shader cache entry; translating again");
         let _ = std::fs::remove_file(&path);
     }
-    MISSES.fetch_add(1, Ordering::Relaxed);
+    if counted {
+        MISSES.fetch_add(1, Ordering::Relaxed);
+    }
     (converter.translate)(container)
 }
 
@@ -514,6 +571,64 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail, false).is_err());
+    }
+
+    /// A translation asked for once more (its host code was let go): read
+    /// back from the cache, not translated; translated again where its entry
+    /// is damaged, or where there is no cache.
+    #[test]
+    fn translations_asked_again_come_back_from_the_cache_or_are_translated_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [3u8; 32];
+        let container = b"a container asked for again".as_slice();
+        let runs = AtomicU64::new(0);
+        let translate = |_: &[u8]| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Ok(shader())
+        };
+        assert_eq!(
+            cached(&cache, &build, container, translate, false),
+            Ok(shader())
+        );
+        assert_eq!(
+            again(Some(&cache), &build, container, translate),
+            Ok(shader())
+        );
+        assert_eq!(runs.load(Ordering::Relaxed), 1, "read back from the cache");
+        for e in walk(dir.path()) {
+            std::fs::write(e, b"VSH2 broken").unwrap();
+        }
+        assert_eq!(
+            again(Some(&cache), &build, container, translate),
+            Ok(shader())
+        );
+        assert_eq!(
+            runs.load(Ordering::Relaxed),
+            2,
+            "a damaged entry is translated again"
+        );
+        // An entry that is not there and cannot be written again (a folder in
+        // its place): translated all the same, by the cache and then here.
+        for e in walk(dir.path()) {
+            std::fs::remove_file(&e).unwrap();
+            std::fs::create_dir(&e).unwrap();
+        }
+        assert_eq!(
+            again(Some(&cache), &build, container, translate),
+            Ok(shader())
+        );
+        assert_eq!(
+            runs.load(Ordering::Relaxed),
+            4,
+            "an entry not written is translated again"
+        );
+        assert_eq!(again(None, &build, container, translate), Ok(shader()));
+        assert_eq!(
+            runs.load(Ordering::Relaxed),
+            5,
+            "no cache: translated again"
+        );
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {
