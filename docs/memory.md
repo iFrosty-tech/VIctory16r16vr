@@ -153,6 +153,10 @@ far (`crates/victory-gpu/src/texture.rs`, `Zeros`). Before, each fill made a
 buffer of zeros as large as the whole texture, alive until its list was reset
 after the bury lag. A bigger buffer replaces the shared one; the old one goes
 when the lists that read it are reset.
+The buffer each submitting thread reads a texture's memory into, before it is
+detiled, goes back to 64 MiB after a texture that needed more
+(`crates/victory-gpu/src/texture.rs`, `with_read`). Before, each such thread
+kept the size of the largest texture it had read, for the run.
 The bury lag stays 64 and the spare scratch 1 GiB: both guard against device
 losses. Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number

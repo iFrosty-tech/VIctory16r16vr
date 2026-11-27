@@ -440,15 +440,39 @@ thread_local! {
     static READ: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Where little RAM limits the budgets, the most a thread's read buffer
+/// keeps after a texture that needed more ([`read_kept_for`]).
+const READ_KEPT: usize = 64 << 20;
+
+/// The bytes a thread's read buffer of `len` bytes keeps after a use: where
+/// `limited` (little RAM limits the budgets), at most [`READ_KEPT`], so that
+/// one large texture does not hold its size in every submitting thread for
+/// the run; elsewhere all of them.
+fn read_kept_for(len: usize, limited: bool) -> usize {
+    if limited { len.min(READ_KEPT) } else { len }
+}
+
 /// Calls `f` with `size` bytes of this thread's read buffer (their
 /// contents are whatever the last texture left).
 fn with_read<R>(size: usize, f: impl FnOnce(&mut [u8]) -> R) -> R {
+    let limited = crate::residency::limited_host_ram();
+    with_read_kept(size, limited, f)
+}
+
+/// [`with_read`], the buffer then cut to what [`read_kept_for`] keeps.
+fn with_read_kept<R>(size: usize, limited: bool, f: impl FnOnce(&mut [u8]) -> R) -> R {
     READ.with(|read| {
         let mut read = read.borrow_mut();
         if read.len() < size {
             read.resize(size, 0);
         }
-        f(&mut read[..size])
+        let out = f(&mut read[..size]);
+        let kept = read_kept_for(read.len(), limited);
+        if kept < read.len() {
+            read.truncate(kept);
+            read.shrink_to_fit();
+        }
+        out
     })
 }
 
@@ -2824,5 +2848,65 @@ mod zero_tests {
             // A level of 1024x512 RGBA8 texels: 2 MiB.
             assert_eq!(held(&shared), limited.then_some(2 << 20));
         }
+    }
+}
+
+#[cfg(test)]
+mod read_tests {
+    use super::*;
+
+    /// This thread's read buffer: its length and its capacity.
+    fn read_buffer() -> (usize, usize) {
+        READ.with(|read| {
+            let read = read.borrow();
+            (read.len(), read.capacity())
+        })
+    }
+
+    /// Runs `f` on a thread of its own, whose read buffer starts empty.
+    fn on_a_new_thread(f: impl FnOnce() + Send + 'static) {
+        std::thread::spawn(f).join().unwrap();
+    }
+
+    /// Where little RAM limits the budgets, a read buffer that a texture
+    /// grew past 64 MiB holds at most 64 MiB once the read is done; the
+    /// read itself had all its bytes.
+    #[test]
+    fn little_ram_lets_the_read_buffer_go_back_to_64_mib() {
+        assert_eq!(read_kept_for(READ_KEPT + 1, true), READ_KEPT);
+        assert_eq!(read_kept_for(READ_KEPT, true), READ_KEPT);
+        assert_eq!(read_kept_for(4096, true), 4096);
+        on_a_new_thread(|| {
+            let size = READ_KEPT + (1 << 20);
+            assert_eq!(with_read_kept(size, true, |read| read.len()), size);
+            let (len, capacity) = read_buffer();
+            assert_eq!(len, READ_KEPT);
+            assert!(capacity <= READ_KEPT, "{capacity} bytes kept");
+        });
+    }
+
+    /// Elsewhere the read buffer keeps the size of the largest texture read,
+    /// as before.
+    #[test]
+    fn enough_ram_keeps_the_read_buffer_at_its_size() {
+        assert_eq!(read_kept_for(READ_KEPT + 1, false), READ_KEPT + 1);
+        on_a_new_thread(|| {
+            let size = READ_KEPT + (1 << 20);
+            with_read_kept(size, false, |_| ());
+            assert!(read_buffer().0 >= size);
+        });
+    }
+
+    /// Below 64 MiB the read buffer is kept for the next texture where little
+    /// RAM limits the budgets too, as before: the next read finds what the
+    /// last one left, without a new allocation.
+    #[test]
+    fn a_read_buffer_under_64_mib_is_kept_for_the_next_read() {
+        on_a_new_thread(|| {
+            with_read_kept(1 << 20, true, |read| read.fill(0x5a));
+            let left = with_read_kept(1 << 20, true, |read| read.iter().all(|&b| b == 0x5a));
+            assert!(left, "the bytes the last read left");
+            assert_eq!(read_buffer().0, 1 << 20);
+        });
     }
 }
