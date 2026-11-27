@@ -98,7 +98,14 @@ the logical cores (10 on 16 threads), besides the 2 that make passes over the
 screen; a quarter of them (so 1) may make the slow ones no draw has asked
 for yet. `VICTORY_PIPELINE_WORKERS` still sets any number, and with it the
 slow ones keep a larger PC's quarter
-(`crates/victory-gpu/src/pipeline/make.rs`, `worker_count`). DirectStorage
+(`crates/victory-gpu/src/pipeline/make.rs`, `worker_count`). The pipeline
+library (1.3 to 1.5 GB, written whole) is saved when the workers run out of
+work, at most once every 20 s, and at the end of the run, not also after each
+pipeline while others wait: a loading burst wrote it every 20 s
+(`crates/victory-gpu/src/pipeline/library.rs`, `saves`; the
+`host pipeline library saved` lines say when). Pipelines made since the last
+save are lost if the run ends without another, as at a device loss, which
+does not save; the driver's own cache still holds them. DirectStorage
 starts at most 4 workers instead of one per logical core (16 on a 16-thread
 PC) (`crates/victory-hle/src/modules/dstorage.rs`, `workers_for`). On every PC,
 each of its workers keeps the buffers it reads, inflates and unpacks a request

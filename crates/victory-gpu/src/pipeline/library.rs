@@ -73,9 +73,10 @@ pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
-/// while the library lives, and the bytes the last save wrote (a buffer of
-/// that size is made, filled and written every time pipelines were added,
-/// at most every 20 s).
+/// while the library lives, and the bytes the last save wrote (the whole
+/// library is written each time pipelines were added: at most every 20 s,
+/// and where little RAM limits the budgets only when the workers drain and
+/// at the end of the run, [`saves`]).
 pub(crate) static BLOB: AtomicU64 = AtomicU64::new(0);
 pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 
@@ -578,15 +579,44 @@ pub(crate) fn pipeline(
     Ok(pso)
 }
 
+/// When a save of the library is asked for: after a worker made a pipeline,
+/// when the workers ran out of work, at the end of the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SaveAt {
+    Made,
+    Drained,
+    Exit,
+}
+
+/// The least time between two saves, but at the end of a run.
+const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Whether a save asked for `at` writes (if pipelines were added), `since`
+/// the last one (`None`: none yet): at the end of a run always; otherwise
+/// once [`SAVE_EVERY`] has passed, after a pipeline or a drain. Where little
+/// RAM limits the budgets (`limited`, `residency::limited_host_ram`) only a
+/// drain does, not each pipeline: a save writes the whole library (1.3 to
+/// 1.5 GB), and during a loading burst one was written every 20 s while the
+/// workers had pipelines waiting. A pipeline made since the last save is
+/// lost if the run ends without another (a device loss does not save); the
+/// driver's own cache still holds it.
+fn saves(at: SaveAt, since: Option<std::time::Duration>, limited: bool) -> bool {
+    match at {
+        SaveAt::Exit => true,
+        SaveAt::Made if limited => false,
+        SaveAt::Made | SaveAt::Drained => since.is_none_or(|t| t >= SAVE_EVERY),
+    }
+}
+
 /// Writes the library and the early list if pipelines were added since the
-/// last save and `SAVE_EVERY` has passed (or `now`).
-pub(crate) fn save(now: bool) {
+/// last save and [`saves`] says so for `at`.
+pub(crate) fn save(at: SaveAt) {
     static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    const SAVE_EVERY: std::time::Duration = std::time::Duration::from_secs(20);
     let (Some(dir), Some(library)) = (DIR.get(), library()) else { return };
     {
         let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
-        if !now && last.is_some_and(|t| t.elapsed() < SAVE_EVERY) {
+        let limited = crate::residency::limited_host_ram();
+        if !saves(at, last.map(|t| t.elapsed()), limited) {
             return;
         }
         *last = Some(std::time::Instant::now());
@@ -844,6 +874,34 @@ mod tests {
         assert!(!early_for(true, false, || false));
         let not_asked = || -> bool { panic!("the list was asked") };
         assert!(early_for(true, true, not_asked));
+    }
+
+    /// Where little RAM limits the budgets: no save after each pipeline, a
+    /// save when the workers drain (at most once every 20 s), and one at the
+    /// end of the run.
+    #[test]
+    fn little_ram_saves_the_library_when_the_workers_drain_not_after_each_pipeline() {
+        let s = std::time::Duration::from_secs;
+        assert!(!saves(SaveAt::Made, None, true));
+        assert!(!saves(SaveAt::Made, Some(s(60)), true));
+        assert!(saves(SaveAt::Drained, None, true));
+        assert!(saves(SaveAt::Drained, Some(s(20)), true));
+        assert!(!saves(SaveAt::Drained, Some(s(19)), true));
+        assert!(saves(SaveAt::Exit, Some(s(1)), true));
+    }
+
+    /// Elsewhere, as before: a save after a pipeline or a drain at most
+    /// every 20 s, and one at the end of the run whenever it is asked.
+    #[test]
+    fn enough_ram_saves_the_library_after_pipelines_at_most_every_20_s() {
+        let s = std::time::Duration::from_secs;
+        for at in [SaveAt::Made, SaveAt::Drained] {
+            assert!(saves(at, None, false), "{at:?}");
+            assert!(saves(at, Some(s(20)), false), "{at:?}");
+            assert!(!saves(at, Some(s(19)), false), "{at:?}");
+        }
+        assert!(saves(SaveAt::Exit, None, false));
+        assert!(saves(SaveAt::Exit, Some(s(1)), false));
     }
 
     #[test]
