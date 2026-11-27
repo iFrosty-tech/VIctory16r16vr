@@ -535,7 +535,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills; where little RAM limits the
-/// budgets, host lists idle in the pool).
+/// budgets, host lists idle in the pool, and buffers fetches no longer
+/// come down into).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
@@ -567,6 +568,8 @@ fn sweep() {
     crate::resource::let_go_idle();
     // Host lists idle in the pool, where little RAM limits the budgets.
     crate::list::let_go_idle(now);
+    // Buffers that fetched bytes came down into, unused for 2 s, the same.
+    let_go_idle_fetches(now, crate::residency::limited_host_ram());
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -2759,6 +2762,167 @@ impl Drop for Deferred {
     }
 }
 
+/// A buffer in PC memory that fetched bytes come down into: the buffer, its
+/// mapping, its bytes.
+type FetchBuffer = (ID3D12Resource, usize, u64);
+
+/// How long a fetch buffer ([`Host::relay_card_back`], [`Host::card_back`])
+/// may go unused, where little RAM limits the budgets, before the sweep lets
+/// it go, as the host lists idle in their pool (A10).
+const FETCH_IDLE_MS: u64 = 2_000;
+
+/// Whether a fetch buffer last used at `used` is let go at `now`: where
+/// little RAM limits the budgets (`limited`), once unused for more than
+/// [`FETCH_IDLE_MS`]; elsewhere it is kept, as before.
+fn fetch_buffer_stale(used: u64, now: u64, limited: bool) -> bool {
+    limited && now.saturating_sub(used) > FETCH_IDLE_MS
+}
+
+/// `slot`, made (again) to hold `total` bytes if it holds fewer, in steps
+/// of 16 MiB, as each fetch did; `None` if no memory could be had.
+fn fetch_buffer<'a>(
+    host: &Host,
+    slot: &'a mut Option<FetchBuffer>,
+    total: u64,
+) -> Option<&'a FetchBuffer> {
+    if slot.as_ref().is_none_or(|b| b.2 < total) {
+        let size = total.next_multiple_of(16 << 20);
+        *slot = host
+            .shared_buffer(size)
+            .map(|(buffer, data)| (buffer, data as usize, size));
+    }
+    slot.as_ref()
+}
+
+/// [`Host::relay_card_back`]'s buffer and when it was last used. The thread
+/// that lands flights holds the lock from before a fetch into it until its
+/// bytes are merged, so the sweep, which only tries the lock, never lets it
+/// go while a fetch may write it or its bytes are read.
+struct RelayInto {
+    buffer: Option<FetchBuffer>,
+    used: u64,
+}
+
+// SAFETY: a D3D12 resource (free-threaded) and its persistent mapping, used
+// under the lock.
+unsafe impl Send for RelayInto {}
+
+static RELAY_INTO: Mutex<RelayInto> = Mutex::new(RelayInto {
+    buffer: None,
+    used: 0,
+});
+
+/// When [`Host::card_back`]'s buffer (`CardWork::fetched`) was last used.
+/// It is used under the lock of [`CARD_WORK`], from before a fetch into it
+/// until its bytes are merged.
+static CARD_FETCHED_USED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// In the sweep: lets go of the fetch buffers unused for more than
+/// [`FETCH_IDLE_MS`] ([`fetch_buffer_stale`]); returns how many went. Each
+/// is used under its lock; one locked now is left for a later sweep.
+fn let_go_idle_fetches(now: u64, limited: bool) -> usize {
+    let relay = match RELAY_INTO.try_lock() {
+        Ok(mut into) if fetch_buffer_stale(into.used, now, limited) => into.buffer.take(),
+        _ => None,
+    };
+    let card = match CARD_WORK.try_lock() {
+        Ok(mut work)
+            if fetch_buffer_stale(CARD_FETCHED_USED.load(Ordering::Relaxed), now, limited) =>
+        {
+            work.as_mut().and_then(|work| work.fetched.take())
+        }
+        _ => None,
+    };
+    // Freed here, outside the locks.
+    usize::from(relay.is_some()) + usize::from(card.is_some())
+}
+
+#[cfg(test)]
+mod fetch_idle_tests {
+    use super::{
+        CARD_FETCHED_USED, CARD_WORK, RELAY_INTO, fetch_buffer, fetch_buffer_stale, host,
+        let_go_idle_fetches, now_ms,
+    };
+    use std::sync::atomic::Ordering;
+    use windows::core::Interface;
+
+    /// Where little RAM limits the budgets, a fetch buffer unused for more
+    /// than 2 s is let go.
+    #[test]
+    fn little_ram_lets_a_fetch_buffer_go_after_2_s_unused() {
+        assert!(fetch_buffer_stale(1000, 3001, true));
+        assert!(!fetch_buffer_stale(1000, 3000, true), "2 s exactly");
+        assert!(!fetch_buffer_stale(5000, 3000, true), "used since");
+    }
+
+    /// Elsewhere it is kept, as before.
+    #[test]
+    fn enough_ram_keeps_fetch_buffers() {
+        assert!(!fetch_buffer_stale(0, 1 << 40, false));
+        assert!(!fetch_buffer_stale(1000, 3001, false));
+    }
+
+    /// A fetch buffer grows in steps of 16 MiB and serves again while it
+    /// holds enough, as before.
+    #[test]
+    fn a_fetch_buffer_grows_in_steps_of_16_mib() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let mut slot = None;
+        let first = fetch_buffer(host, &mut slot, 1).cloned().expect("a buffer");
+        assert_eq!(first.2, 16 << 20);
+        let again = fetch_buffer(host, &mut slot, 16 << 20)
+            .cloned()
+            .expect("a buffer");
+        assert_eq!(again.0.as_raw(), first.0.as_raw(), "the same buffer");
+        let larger = fetch_buffer(host, &mut slot, (16 << 20) + 1)
+            .cloned()
+            .expect("a buffer");
+        assert_eq!(larger.2, 32 << 20);
+        assert_ne!(larger.0.as_raw(), first.0.as_raw());
+    }
+
+    /// The sweep lets go of the relay's and the card read-back's buffers
+    /// once unused for more than 2 s where little RAM limits the budgets,
+    /// and keeps them elsewhere.
+    #[test]
+    fn the_sweep_lets_go_of_fetch_buffers_unused_for_2_s() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let card = host.card_ready();
+        let used = now_ms();
+        {
+            let mut into = RELAY_INTO.lock().unwrap();
+            assert!(fetch_buffer(host, &mut into.buffer, 1).is_some());
+            into.used = used;
+        }
+        if card {
+            let mut work = CARD_WORK.lock().unwrap();
+            let work = work.as_mut().expect("the card's work");
+            assert!(fetch_buffer(host, &mut work.fetched, 1).is_some());
+            CARD_FETCHED_USED.store(used, Ordering::Relaxed);
+        }
+        let held = || {
+            (
+                RELAY_INTO.lock().unwrap().buffer.is_some(),
+                CARD_WORK
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .is_some_and(|w| w.fetched.is_some()),
+            )
+        };
+        let_go_idle_fetches(used + 2000, true);
+        assert_eq!(held(), (true, card), "2 s exactly");
+        let_go_idle_fetches(used + (1 << 30), false);
+        assert_eq!(held(), (true, card), "elsewhere");
+        let_go_idle_fetches(used + (1 << 30), true);
+        assert_eq!(held(), (false, false));
+    }
+}
+
 /// Whether a queue's submissions go to the card without a wait for each
 /// (`VICTORY_LATE_WAIT=1`; off by default, and off in the timing run, which
 /// waits for every list on its own).
@@ -3934,8 +4098,6 @@ struct RelayFetch {
     event: HANDLE,
     /// The last value signalled on `fence`.
     sent: u64,
-    /// Buffer, mapping, bytes.
-    buffer: Option<(ID3D12Resource, usize, u64)>,
     /// Pieces caught while a later flight was writing them.
     suspects: torn::Suspects,
     /// What earlier fetches brought of flights not landed yet.
@@ -5221,7 +5383,6 @@ impl Host {
                 fence,
                 event,
                 sent: 0,
-                buffer: None,
                 suspects: torn::Suspects::default(),
                 had: crate::land::Had::default(),
             })
@@ -5353,11 +5514,11 @@ impl Host {
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
         };
-        if f.buffer.as_ref().is_none_or(|b| b.2 < total) {
-            let size = total.next_multiple_of(16 << 20);
-            f.buffer = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
-        }
-        let Some((buffer, data, _)) = f.buffer.clone() else {
+        // Held until the fetched bytes are merged: the sweep lets the buffer
+        // go only between fetches (A10).
+        let mut into = RELAY_INTO.lock().unwrap_or_else(|e| e.into_inner());
+        into.used = now_ms();
+        let Some((buffer, data, _)) = fetch_buffer(self, &mut into.buffer, total).cloned() else {
             fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes, VICTORY_RELAY=1)"));
         };
         f.sent += 1;
@@ -5670,11 +5831,10 @@ impl Host {
         }
         let mut written = vec![0usize; plan.ranges.len()];
         if !pieces.is_empty() {
-            if work.fetched.as_ref().is_none_or(|f| f.2 < total) {
-                let size = total.next_multiple_of(16 << 20);
-                work.fetched = self.shared_buffer(size).map(|(buffer, data)| (buffer, data as usize, size));
-            }
-            let Some((fetched, data, _)) = &work.fetched else {
+            // (Under the lock of the card's work until the fetched bytes
+            // are merged: the sweep lets the buffer go only between fetches.)
+            CARD_FETCHED_USED.store(now_ms(), Ordering::Relaxed);
+            let Some((fetched, data, _)) = fetch_buffer(self, &mut work.fetched, total) else {
                 fail(format_args!("no memory to fetch what shaders wrote to the card's memory ({total} bytes)"));
             };
             let waiting = std::time::Instant::now();

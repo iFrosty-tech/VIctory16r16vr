@@ -173,6 +173,13 @@ The buffer each submitting thread reads a texture's memory into, before it is
 detiled, goes back to 64 MiB after a texture that needed more
 (`crates/victory-gpu/src/texture.rs`, `with_read`). Before, each such thread
 kept the size of the largest texture it had read, for the run.
+What shaders wrote to copies in the card's memory is fetched into a buffer
+in RAM: the relay's (`VICTORY_RELAY`), or the one used after a waited
+submission. Each grows in steps of 16 MiB to the largest fetch so far. The
+sweep lets each go once it has been unused for 2 s, and the next fetch makes
+it again (`crates/victory-gpu/src/host.rs`, `fetch_buffer_stale`). A fetch
+runs under a lock that the sweep only tries, so a buffer is never let go
+during a fetch.
 The bury lag stays 64 and the spare scratch 1 GiB: both guard against device
 losses. Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number
