@@ -199,7 +199,7 @@ fn shade() -> [f32; 2] {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
+#define RS "RootConstants(num32BitConstants=15, b0), DescriptorTable(SRV(t0, flags=DESCRIPTORS_VOLATILE)), DescriptorTable(UAV(u0)), UAV(u1), UAV(u2), UAV(u3)"
 #define CX 64
 #define CY 36
 #define CELLS (CX * CY)
@@ -631,6 +631,46 @@ mod tests {
         assert_eq!(role(b"..CS_CacheScreenSpaceRadiance_eed2fc35.."), Some(Role::Radiance));
         assert_eq!(role(b"CS_AccumulateLocalLightInscatteringVolume_7e2f5eef"), Some(Role::Air));
         assert_eq!(role(b"CS_TemporalResolve"), None);
+    }
+
+    /// The radiance and air roles bind their image's UAV as the depth table
+    /// they never read (`draw.rs`, `Role::Radiance | Role::Air`): the depth
+    /// range's views are volatile, so the debug layer does not check them
+    /// when the table is set (id 646 in the device-reset runs).
+    #[test]
+    fn the_depth_tables_views_are_volatile() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D_ROOT_SIGNATURE_VERSION_1_1, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+            D3D12CreateVersionedRootSignatureDeserializer,
+            ID3D12VersionedRootSignatureDeserializer,
+        };
+        use windows::core::Interface;
+        let code =
+            crate::host::compile(&format!("#define KEEP\n{SOURCE}"), s!("keep"), s!("cs_5_1"))
+                .expect("keep");
+        // SAFETY: `code` is a compiled shader with its root signature; the
+        // out pointer receives an owned reference of the asked interface; the
+        // description lives as long as the deserializer.
+        let flags = unsafe {
+            let mut raw = std::ptr::null_mut();
+            D3D12CreateVersionedRootSignatureDeserializer(
+                code.as_ptr().cast(),
+                code.len(),
+                &ID3D12VersionedRootSignatureDeserializer::IID,
+                &mut raw,
+            )
+            .expect("reader");
+            let reader = ID3D12VersionedRootSignatureDeserializer::from_raw(raw);
+            let desc = &*reader
+                .GetRootSignatureDescAtVersion(D3D_ROOT_SIGNATURE_VERSION_1_1)
+                .expect("desc");
+            let depth = &*desc.Anonymous.Desc_1_1.pParameters.add(1);
+            (*depth.Anonymous.DescriptorTable.pDescriptorRanges).Flags
+        };
+        assert!(
+            flags.contains(D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE),
+            "{flags:?}"
+        );
     }
 
     /// The passes compile with the system's compiler and the host takes them.
