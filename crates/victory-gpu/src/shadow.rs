@@ -5188,7 +5188,16 @@ impl Shadow {
 
     /// Shaders store in it what is not declared: from here on only the dwords
     /// the title changes go up ([`by_address`]).
+    ///
+    /// Those are found against the CPU's side, so a copy with no RAM side
+    /// ([`Shadow::card_only`]) gets one first ([`Shadow::make_ram_side`]):
+    /// otherwise each page the title writes would go up whole from title
+    /// memory, over what the shaders stored beside it on the card (the
+    /// structure builder's stores by address, `crate::memory`). It is called
+    /// while the storing dispatch is recorded, so the whole copy goes up with
+    /// that submission's sends, ahead of the stores.
     pub(crate) fn keep_stores(&self) {
+        self.make_ram_side();
         self.changes_only.store(true, Ordering::Relaxed);
     }
 
@@ -5620,6 +5629,15 @@ impl Shadow {
     /// `refused`: the card had no room for one with no RAM side.
     pub(crate) fn test_ram_buffer(start: u64, len: u64, refused: bool) -> Option<Arc<Shadow>> {
         ram_buffer(start, len, len.next_multiple_of(1 << 16), refused).map(Arc::new)
+    }
+
+    /// Puts a copy in the card's memory among those whose changes a
+    /// submission takes ([`card_dirty`]), as [`lookup`] and [`loose`] do.
+    pub(crate) fn test_among_carded(self: &Arc<Self>) {
+        CARDED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Arc::downgrade(self));
     }
 }
 

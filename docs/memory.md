@@ -98,8 +98,10 @@ Copies of title buffers that go to the card's memory (the big ones, see
 (`crates/victory-gpu/src/shadow.rs`, `buffer_card_only`): their changed pages
 go up from title memory the same way. A copy that shaders are declared to
 write gets its RAM side then, filled whole from title memory, and keeps both
-sides from there on, as on a larger PC; title buffers often are written, so
-the saving is the copies shaders only read. Where the card has no room, the
+sides from there on, as on a larger PC. So does a copy the structure builder
+stores in by address (ray tracing): beside its stores, only the words the
+title changed may go up. Title buffers often are written, so the saving is
+the copies shaders only read. Where the card has no room, the
 copy is made in RAM as on a larger PC. Each counts its size against the heap
 pass's budget above, as a copy in RAM does. They are not counted with the host
 copies of title memory on the `memory: ` line, but in a clause of their own.

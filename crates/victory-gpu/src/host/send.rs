@@ -767,6 +767,182 @@ mod tests {
             );
         }
 
+        /// A dword the structure builder stores by address in a title
+        /// buffer's copy (`crate::memory`, `Shadow::keep_stores`), at offset
+        /// 0x2100, and the title's write of a dword at 0x2000 in the same
+        /// page: the T9 verifier's `probe_keep_stores_card_only_and_two_sided`.
+        /// The copy is sent, the builder's dispatch keeps its stores, that
+        /// submission's sends go up and its store lands on the card, the title
+        /// writes, and the next sends go up. Returns what went up with the
+        /// builder's submission, what went up after the title's write, and
+        /// the card's side then.
+        fn kept_store(
+            host: &Host,
+            shadow: &Arc<Shadow>,
+            title: &mut [u8],
+        ) -> (Vec<(usize, usize)>, Vec<(usize, usize)>, Vec<u8>) {
+            send_up(host, shadow);
+            shadow.keep_stores();
+            let with_builder = send(host, shadow);
+            let (up, data) = host.shared_buffer(1 << 16).expect("a buffer");
+            // SAFETY: the mapping of a buffer of our own; an open list, live
+            // buffers.
+            unsafe { data.cast::<u32>().write(0xcafe_babe) };
+            run(host, |list| unsafe {
+                list.CopyBufferRegion(&shadow.buffer, 0x2100, &up, 0, 4)
+            });
+            title[0x2000..0x2004].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+            let after = send_up(host, shadow);
+            (with_builder, after, on_card(host, shadow))
+        }
+
+        #[test]
+        fn a_store_the_structure_builder_keeps_survives_a_title_write_in_its_page() {
+            let Some(host) = host() else {
+                return; // no host GPU
+            };
+            let title = title(0x5a);
+            let shadow = Shadow::test_card_only_buffer(title.as_ptr() as u64, BUFFER as u64)
+                .expect("a copy on the card");
+            let (with_builder, after, card) = kept_store(host, &shadow, title);
+            assert_eq!(
+                card[0x2100..0x2104],
+                0xcafe_babeu32.to_le_bytes(),
+                "the builder's store stays on the card (sent after the title's write: {after:x?})"
+            );
+            assert_eq!(
+                after,
+                [(0x2000, 0x2004)],
+                "only the dword the title changed goes up"
+            );
+            assert!(
+                card[..BUFFER]
+                    .iter()
+                    .zip(&title[..BUFFER])
+                    .enumerate()
+                    .all(|(i, (c, t))| c == t || (0x2100..0x2104).contains(&i)),
+                "the card holds title memory beside the store"
+            );
+            assert!(
+                !shadow.card_only(),
+                "kept stores give the copy its RAM side"
+            );
+            assert_eq!(
+                with_builder,
+                [(0, BUFFER)],
+                "the whole copy goes up ahead of the builder's stores"
+            );
+        }
+
+        /// [`kept_store`] of a copy with both sides, as before T9: its RAM
+        /// side made nothing new go up.
+        #[test]
+        fn a_store_the_structure_builder_keeps_in_a_copy_with_both_sides_survives_as_before() {
+            let Some(host) = host() else {
+                return; // no host GPU
+            };
+            const BIG: usize = 16 << 20;
+            // SAFETY: a plain allocation of our own, never given back.
+            let at = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    BIG,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            };
+            assert!(!at.is_null());
+            // SAFETY: `BIG` bytes just committed.
+            let title = unsafe { std::slice::from_raw_parts_mut(at.cast::<u8>(), BIG) };
+            for (i, b) in title.iter_mut().enumerate() {
+                *b = (i * 7 + i / 251) as u8 ^ 0x5a;
+            }
+            let shadow = Shadow::test_ram_buffer(at as u64, BIG as u64, false).expect("a copy");
+            if !shadow.carded() {
+                return; // the card had no room at this moment
+            }
+            let (with_builder, after, card) = kept_store(host, &shadow, title);
+            assert_eq!(card[0x2100..0x2104], 0xcafe_babeu32.to_le_bytes());
+            assert_eq!(after, [(0x2000, 0x2004)]);
+            assert_eq!(card[0x2000..0x2004], title[0x2000..0x2004]);
+            assert!(with_builder.is_empty(), "nothing new to send");
+        }
+
+        /// The T9 verifier's `probe_card_before_ordering`: a copy with no RAM
+        /// side that a submission looks at (`crate::picked`) gets its RAM
+        /// side in `Host::card_before` before what changed is taken, so the
+        /// whole of it goes up ahead of the lists. A page the title wrote
+        /// after the refresh (Q, at 0x30000) is then the same on the card and
+        /// in the RAM side, and a shader's write in Q's 64 KiB piece puts only
+        /// itself into title memory. Taken after, the card held Q's old
+        /// bytes and the merge put them over the title's write.
+        #[test]
+        fn a_copy_on_the_card_alone_that_is_looked_at_goes_up_whole_before_the_merge() {
+            let Some(host) = host() else {
+                return; // no host GPU
+            };
+            if !crate::shadow::cards() || !host.card_ready() || !host.sends_from_title() {
+                return; // no copies in the card's memory, or no sends of ours
+            }
+            let title = title(0x2d);
+            let at = title.as_ptr() as usize;
+            let shadow = Shadow::test_card_only_buffer(at as u64, BUFFER as u64)
+                .expect("a copy on the card");
+            // Among the copies whose changes `card_before` takes.
+            shadow.test_among_carded();
+            // The first submission: the whole copy goes up.
+            shadow.update(at, BUFFER);
+            let plan = host.card_before(&[], &Default::default(), false);
+            run(host, |_| {});
+            drop(plan);
+            assert!(
+                on_card(host, &shadow)[..BUFFER] == title[..BUFFER],
+                "the first send"
+            );
+            // The next submission's refresh takes page P; the title writes
+            // page Q after it.
+            title[0x10000..0x10004].copy_from_slice(&0xaaaa_aaaau32.to_le_bytes());
+            shadow.update(at + 0x10000, 4);
+            title[0x30000..0x30004].copy_from_slice(&0xbbbb_bbbbu32.to_le_bytes());
+            let picked = crate::picked::Ranges {
+                written: Vec::new(),
+                looked: vec![(shadow.clone(), at, BUFFER)],
+            };
+            let plan = host.card_before(&[], &picked, false);
+            run(host, |_| {});
+            let card = on_card(host, &shadow);
+            let ram = shadow.card_held(0, LEN);
+            let differ = card[..BUFFER]
+                .iter()
+                .zip(&ram)
+                .filter(|(c, r)| c != r)
+                .count();
+            // A shader writes a dword in Q's piece, on the card.
+            let (up, data) = host.shared_buffer(1 << 16).expect("a buffer");
+            // SAFETY: the mapping of a buffer of our own; an open list, live
+            // buffers.
+            unsafe { data.cast::<u32>().write(0xdead_beef) };
+            run(host, |list| unsafe {
+                list.CopyBufferRegion(&shadow.buffer, 0x30100, &up, 0, 4)
+            });
+            let card = on_card(host, &shadow);
+            let mut scratch = Vec::new();
+            let merged = shadow.card_merge(0x30000, &card[0x30000..0x40000], &mut scratch);
+            drop(plan);
+            assert_eq!(
+                title[0x30000..0x30004],
+                [0xbb; 4],
+                "title memory keeps the title's write ({differ} bytes differed between the card and the RAM side)"
+            );
+            assert_eq!(
+                title[0x30100..0x30104],
+                0xdead_beefu32.to_le_bytes(),
+                "the shader's write is merged"
+            );
+            assert_eq!(merged, 4, "only the shader's write is merged");
+            assert_eq!(differ, 0, "the card's side holds what the RAM side does");
+        }
+
         /// The T7.2 verifier's `round_trip`: what the title writes reaches
         /// the card at the next refresh, also when it writes after the
         /// refresh's asking, in write-watched memory (`watch`) or not.
