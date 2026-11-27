@@ -534,7 +534,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
-/// host copies of textures the title fills).
+/// host copies of textures the title fills; where little RAM limits the
+/// budgets, host lists idle in the pool).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
@@ -564,6 +565,8 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+    // Host lists idle in the pool, where little RAM limits the budgets.
+    crate::list::let_go_idle(now);
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -6956,6 +6959,13 @@ impl HostList {
     /// The list is now at `now` ([`Where`], the memory line).
     pub(crate) fn is(&self, now: Where) {
         self._alive.is(now);
+    }
+
+    /// The most calls the list recorded between two resets ([`CALLS`]),
+    /// standing in for what its allocators keep (diagnostics builds).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn most_calls(&self) -> u64 {
+        self._alive.most.load(Ordering::Relaxed)
     }
 
     /// Something changed in this list that bringing a draw's textures and

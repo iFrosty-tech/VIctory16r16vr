@@ -73,6 +73,15 @@ let go after its request, so a worker keeps at most 24 MiB (`Scratch`). The
 `dstorage: workers` line at start gives the count and `limited`; the debug
 line `dstorage: last … s` gives `busy_workers` and `bcpack_workers`: values
 near 4 mean streaming waits on the workers.
+Host lists that wait in the pool for more than 2 s are destroyed by the sweep
+(not with `VICTORY_SWEEP=0`), at most 64 at a time and the oldest first,
+instead of kept until a list is wanted again: a command allocator keeps the
+memory of its largest recording through its resets
+(`crates/victory-gpu/src/list.rs`, `stale_idle`). The sweep runs at most once
+a second, before a submission, and only while nothing is in the air; with the
+relay, a submission waits for the card every second and a half to make such
+a moment. Each list has run and was reset when it entered the pool. The
+`memory, host lists:` line counts them (below).
 The bury lag stays 64 and the spare scratch 1 GiB: both guard against device
 losses. Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number
@@ -145,7 +154,7 @@ the highest value seen for the process figures.
 | `memory map (` | Committed bytes by kind and how much of each is in physical memory. |
 | `memory map, other private allocations by size` | The rest, grouped by allocation size: the sizes name their owners. |
 | `memory, what holds it: ` | Host lists, their scratch chunks and upload buffers, windows of title memory, our own allocations. |
-| `memory, host lists: ` | Host lists by where they are, and the calls they record (see below). |
+| `memory, host lists: ` | Host lists by where they are, the calls they record, and those the sweep destroyed (see below). |
 | `memory, window holders: ` | What keeps windows of title memory from the sweep that lets idle ones go. Clones of a window: the heap buffer pass, buried lists (settled flights not given back yet), lists of flights still in the line, the card's plans and steps, and elsewhere (lists being recorded or queued). References to its buffer: slots of the title's heap, our dynamic slots, lists in the line, other references (retired, per-thread views). Then a recent ask. A window may have several holders. "Free to go" is what the next sweep may let go (none with `VICTORY_SWEEP=0`); "held by the heap pass and the title's slots alone" is what nothing else holds. "Left out" names what was busy and not counted. A list lets its refreshes of windows go when it lands, so buried lists hold windows only through what their shaders write, their root views and their copies done on the card. |
 | `memory by category` | The summary by category (approximate and overlapping, not a sum). |
 | `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did). Such lines for many seconds in a row mean slots read as zeros that long. |
@@ -171,7 +180,8 @@ not say how big an allocator is. The `memory, host lists:` line shows:
 
 - **Where the lists are**, and the counts add up to the lists alive:
   - *idle in the pool*: kept for reuse, at most 512 lists or 256 MiB of
-    scratch (`crates/victory-gpu/src/list.rs`, `IDLE_MOST`);
+    scratch (`crates/victory-gpu/src/list.rs`, `IDLE_MOST`); with the budgets
+    of a smaller PC, those idle for more than 2 s go at the sweep;
   - *parked on title lists*: a title or THIN back list sent the list it
     recorded and holds this one, closed and empty, until the title resets it;
   - *in flight*: sent, waiting for the card;
@@ -184,6 +194,10 @@ not say how big an allocator is. The `memory, host lists:` line shows:
 
   Every call on the list counts, `Close` among them, so read the figures as
   approximate. A parked list's empty recording is not counted.
+- **Destroyed by the sweep** since the start, with the budgets of a smaller
+  PC: the lists, the sum of their largest recordings (what their allocators
+  kept), and the scratch they kept. All zero on a larger PC and with
+  `VICTORY_SWEEP=0`.
 
 ## Comparing two runs
 

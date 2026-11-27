@@ -212,10 +212,11 @@ impl Detached {
     }
 }
 
-/// A host list that has run and waits to be used again, and the bytes of
-/// upload memory it keeps.
+/// A host list that has run and waits to be used again, the bytes of
+/// upload memory it keeps, and when it was put in the pool
+/// ([`crate::host::now_ms`]).
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, u64);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -246,7 +247,13 @@ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 #[cfg(windows)]
 fn pools() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| pools_for(std::env::var_os("VICTORY_LIST_POOL").as_deref()))
+}
+
+/// [`pools`] by the switch's value (`asked`): off only for `0`.
+#[cfg(windows)]
+fn pools_for(asked: Option<&std::ffi::OsStr>) -> bool {
+    asked.is_none_or(|v| v != "0")
 }
 
 /// A host list open for recording: one that has run, as a title's list is
@@ -256,13 +263,13 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => {
+        Some(Idle(list, _, _)) => {
             list.is(crate::host::Where::Elsewhere);
             Some(list)
         }
@@ -293,10 +300,82 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
             host.is(crate::host::Where::Idle);
-            idle.0.push(Idle(host, bytes));
+            // (Read under the lock, so the pool stays oldest first.)
+            idle.0.push(Idle(host, bytes, crate::host::now_ms()));
             idle.1 += bytes;
         }
     }
+}
+
+/// How long a host list may wait in the pool, where little RAM limits the
+/// budgets, before the sweep destroys it: its allocators keep the memory of
+/// the largest recording it ever made, which a reset does not give back
+/// (run 6: 1,528 host lists alive when the device was lost, and private
+/// bytes grew 13,225 MB while lists were made).
+#[cfg(windows)]
+const IDLE_FOR_MS: u64 = 2_000;
+
+/// The most host lists one sweep destroys: it runs on a submitting thread,
+/// holding the lock of submissions, and 512 lists of 4,000 barriers each
+/// took 163–167 ms to destroy there in one go. The rest go at later sweeps,
+/// oldest first.
+#[cfg(windows)]
+const SWEEP_MOST: usize = 64;
+
+/// How many host lists at the front of the pool (the oldest: [`fresh_list`]
+/// takes from its back) the sweep at `now` destroys, by when each was put
+/// there (`since`, oldest first): where little RAM limits the budgets
+/// (`limited`), those idle for more than [`IDLE_FOR_MS`], at most
+/// [`SWEEP_MOST`]; elsewhere none, as before.
+#[cfg(windows)]
+fn stale_idle(since: impl IntoIterator<Item = u64>, now: u64, limited: bool) -> usize {
+    if !limited {
+        return 0;
+    }
+    since
+        .into_iter()
+        .take_while(|&put| now.saturating_sub(put) > IDLE_FOR_MS)
+        .take(SWEEP_MOST)
+        .count()
+}
+
+/// Host lists the sweep destroyed since the start ([`let_go_idle`]), the
+/// bytes of scratch they kept, and the sum of each one's most calls in one
+/// recording (diagnostics builds: it stands in for what its allocators
+/// kept), for the memory line.
+#[cfg(windows)]
+pub(crate) static SWEPT: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// At the sweep (`now`, [`crate::host::now_ms`]): destroys the host lists
+/// idle in the pool for more than [`IDLE_FOR_MS`] where little RAM limits
+/// the budgets ([`stale_idle`]), and says how many. Each came through
+/// [`recycle`], so its last submission has run, and it was reset there.
+#[cfg(windows)]
+pub(crate) fn let_go_idle(now: u64) -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let n = stale_idle(
+            idle.0.iter().map(|i| i.2),
+            now,
+            crate::residency::limited_host_ram(),
+        );
+        if n == 0 {
+            return 0;
+        }
+        let gone: Vec<Idle> = idle.0.drain(..n).collect();
+        idle.1 -= gone.iter().map(|i| i.1).sum::<u64>();
+        gone
+    };
+    SWEPT[0].fetch_add(gone.len() as u64, Relaxed);
+    SWEPT[1].fetch_add(gone.iter().map(|i| i.1).sum::<u64>(), Relaxed);
+    #[cfg(feature = "diagnostics")]
+    SWEPT[2].fetch_add(gone.iter().map(|i| i.0.most_calls()).sum::<u64>(), Relaxed);
+    let n = gone.len();
+    // Outside the pool's lock: each list's allocators and objects go.
+    drop(gone);
+    n
 }
 
 /// A wait for a memory value recorded into list `this`, with waits cut
@@ -2455,5 +2534,102 @@ mod tests {
         for object in [buffer, list, allocator] {
             assert_eq!(release(object), 0);
         }
+    }
+
+    /// Where little RAM limits the budgets, the sweep destroys the host
+    /// lists at the front of the pool that have waited there for more than
+    /// 2 s; one that waited exactly 2 s, and every one after it, stays.
+    #[cfg(windows)]
+    #[test]
+    fn little_ram_destroys_host_lists_idle_for_more_than_2_s() {
+        assert_eq!(stale_idle([0, 900, 1_000, 2_500], 3_000, true), 2);
+        assert_eq!(stale_idle([0, 900], 2_900, true), 1);
+        assert_eq!(stale_idle([2_000, 2_500], 3_000, true), 0);
+        assert_eq!(stale_idle([], 60_000, true), 0);
+    }
+
+    /// Elsewhere the pool keeps its host lists however long they wait, as
+    /// before.
+    #[cfg(windows)]
+    #[test]
+    fn enough_ram_keeps_idle_host_lists_in_the_pool() {
+        assert_eq!(stale_idle([0, 900, 1_000, 2_500], 3_000, false), 0);
+        assert_eq!(stale_idle([0], u64::MAX, false), 0);
+    }
+
+    /// `VICTORY_LIST_POOL=0` still turns the pool off (each host list is
+    /// made new and thrown away, so the sweep finds none to destroy); unset
+    /// or anything else keeps it on.
+    #[cfg(windows)]
+    #[test]
+    fn the_list_pool_switch_keeps_its_meaning() {
+        use std::ffi::OsStr;
+        assert!(!pools_for(Some(OsStr::new("0"))));
+        assert!(pools_for(None));
+        assert!(pools_for(Some(OsStr::new("1"))));
+    }
+
+    /// One sweep destroys at most 64 host lists, the oldest; the rest go at
+    /// the sweeps after it.
+    #[cfg(windows)]
+    #[test]
+    fn a_sweep_destroys_at_most_64_host_lists() {
+        assert_eq!(stale_idle(vec![0; 512], 3_000, true), 64);
+        assert_eq!(stale_idle(vec![0; 64], 3_000, true), 64);
+        assert_eq!(stale_idle(vec![0; 10], 3_000, true), 10);
+    }
+
+    /// Through the pool itself: host lists put there ([`recycle`]) are
+    /// destroyed by the sweep's call 2 s later ([`let_go_idle`]) where
+    /// little RAM limits the budgets, at most 64 a call, until none older
+    /// than 2 s is left; elsewhere none. Other tests use the pool meanwhile,
+    /// so only what this test's calls did, and what is old, is looked at.
+    #[cfg(windows)]
+    #[test]
+    fn the_sweep_destroys_the_pools_host_lists_idle_for_more_than_2_s() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let made: Vec<Detached> = (0..SWEEP_MOST + 6)
+            .filter_map(|_| host.new_list().ok())
+            .map(|list| {
+                // (Never sent: nothing of it runs, and a reset wants it
+                // closed.)
+                list.close();
+                Detached {
+                    host: list,
+                    _uploads: Vec::new(),
+                    _state: Default::default(),
+                }
+            })
+            .collect();
+        let ran: Vec<usize> = (0..made.len()).collect();
+        recycle(made, &ran);
+        // Each list in the pool now is idle for more than 2 s at `at`; one
+        // put there after the sleep is not.
+        let put = crate::host::now_ms();
+        let at = put + IDLE_FOR_MS + 1;
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        if !crate::residency::limited_host_ram() {
+            assert_eq!(let_go_idle(at), 0);
+            return;
+        }
+        for _ in 0..=IDLE_MOST.0 / SWEEP_MOST {
+            let gone = let_go_idle(at);
+            assert!(
+                gone <= SWEEP_MOST,
+                "{gone} host lists destroyed in one call"
+            );
+            if gone == 0 {
+                break;
+            }
+        }
+        let idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let old = idle
+            .0
+            .iter()
+            .filter(|i| at.saturating_sub(i.2) > IDLE_FOR_MS)
+            .count();
+        assert_eq!(old, 0, "host lists idle for more than 2 s left in the pool");
     }
 }

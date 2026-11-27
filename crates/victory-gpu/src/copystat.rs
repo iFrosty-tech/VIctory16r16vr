@@ -851,15 +851,20 @@ fn log_memory_map() {
 /// The memory line of host lists: how many are where (`at`, by
 /// [`crate::host::Where`]), the sum of each alive list's most calls in one
 /// recording (`calls`), and, since the last line (`recent`), recordings,
-/// their calls, and the most in one.
-fn host_lists_text(at: &[u64], calls: u64, recent: [u64; 3]) -> String {
+/// their calls, and the most in one; then the lists the sweep destroyed
+/// since the start (`swept`, `crate::list::SWEPT`): how many, the sum of
+/// their most calls, and the bytes of scratch they kept.
+fn host_lists_text(at: &[u64], calls: u64, recent: [u64; 3], swept: [u64; 3]) -> String {
     let [recordings, recorded, most] = recent;
+    let [destroyed, scratch, destroyed_calls] = swept;
     format!(
         "memory, host lists: {} alive: {} idle in the pool, {} parked on title lists, {} in \
          flight, {} buried, {} elsewhere (being recorded, queued, not used yet, the host's own); \
          calls recorded between two resets, standing in for the size of their allocators: {} the \
          sum of each alive list's most; since the last line {} recordings of {} calls, the most \
-         {} in one",
+         {} in one; destroyed by the sweep since the start (idle in the pool for more than 2 s, \
+         where little RAM limits the budgets): {} lists, {} calls the sum of their most, {} MB \
+         of scratch they kept",
         at.iter().sum::<u64>(),
         at[1],
         at[2],
@@ -869,7 +874,10 @@ fn host_lists_text(at: &[u64], calls: u64, recent: [u64; 3]) -> String {
         calls,
         recordings,
         recorded,
-        most
+        most,
+        destroyed,
+        destroyed_calls,
+        scratch >> 20
     )
 }
 
@@ -878,14 +886,16 @@ mod host_lists_tests {
     /// The counts are printed by name, alive being their sum.
     #[test]
     fn the_host_list_line_names_each_count() {
-        let text = super::host_lists_text(&[5, 1, 2, 3, 4], 900, [6, 70, 30]);
+        let text = super::host_lists_text(&[5, 1, 2, 3, 4], 900, [6, 70, 30], [7, 3 << 20, 400]);
         assert_eq!(
             text,
             "memory, host lists: 15 alive: 1 idle in the pool, 2 parked on title lists, 3 in \
              flight, 4 buried, 5 elsewhere (being recorded, queued, not used yet, the host's \
              own); calls recorded between two resets, standing in for the size of their \
              allocators: 900 the sum of each alive list's most; since the last line 6 \
-             recordings of 70 calls, the most 30 in one"
+             recordings of 70 calls, the most 30 in one; destroyed by the sweep since the \
+             start (idle in the pool for more than 2 s, where little RAM limits the \
+             budgets): 7 lists, 400 calls the sum of their most, 3 MB of scratch they kept"
         );
     }
 }
@@ -1129,7 +1139,8 @@ fn log_memory() {
     let at: Vec<u64> = crate::host::WHERE.iter().map(|w| w.load(Relaxed)).collect();
     let calls = crate::host::CALLS[0].load(Relaxed);
     let recent = [1, 2, 3].map(|i| crate::host::CALLS[i].swap(0, Relaxed));
-    tracing::info!("{}", host_lists_text(&at, calls, recent));
+    let swept = crate::list::SWEPT.each_ref().map(|s| s.load(Relaxed));
+    tracing::info!("{}", host_lists_text(&at, calls, recent, swept));
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.
