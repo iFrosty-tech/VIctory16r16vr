@@ -3038,6 +3038,74 @@ static LINE: Mutex<Line> = Mutex::new(Line {
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
 
+/// What the line of flights holds of the window copies, for the memory
+/// line's window holders: per copy (its `Arc` pointer), the clones held by
+/// the lists of settled flights not given back yet (buried, [`land`]), by
+/// the lists of flights still in the line, and by what compares or brings
+/// up to date their card side (card plans, ranges written back, card
+/// steps); per host object (its `IUnknown` pointer), the references those
+/// lists keep; and how many of those lists were being recorded into (their
+/// holders are left out).
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+pub(crate) struct LineHolders {
+    pub(crate) buried: std::collections::HashMap<usize, u64>,
+    pub(crate) flying: std::collections::HashMap<usize, u64>,
+    pub(crate) card: std::collections::HashMap<usize, u64>,
+    pub(crate) kept: std::collections::HashMap<usize, u64>,
+    pub(crate) busy_lists: u64,
+}
+
+/// [`LineHolders`] now, or `None` while the line is busy (nothing is waited
+/// for: it is the submitting thread's lock).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn line_holders() -> Option<LineHolders> {
+    let line = LINE.try_lock().ok()?;
+    let mut out = LineHolders::default();
+    let list = |detached: &crate::list::Detached, buried: bool, out: &mut LineHolders| {
+        let clones = if buried {
+            &mut out.buried
+        } else {
+            &mut out.flying
+        };
+        if !detached.host().window_holders(clones, &mut out.kept) {
+            out.busy_lists += 1;
+        }
+        detached.state().root_holders(clones);
+    };
+    for (lists, _) in &line.landed {
+        for detached in lists {
+            list(detached, true, &mut out);
+        }
+    }
+    for late in &line.line {
+        let Late::Run(flight) = late else {
+            continue;
+        };
+        for detached in &flight.lists {
+            list(detached, false, &mut out);
+        }
+        let mut card = |shadow: &std::sync::Arc<crate::shadow::Shadow>| {
+            *out.card
+                .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                .or_default() += 1;
+        };
+        if let Some(plan) = &flight.card {
+            plan.ranges.iter().for_each(|range| card(&range.shadow));
+            plan._synced.iter().for_each(&mut card);
+        }
+        flight.back.iter().for_each(|(shadow, _)| card(shadow));
+        if let Some(own) = &flight.own {
+            own.window_copies().for_each(&mut card);
+            // The card steps' own list refreshes and writes copies too.
+            if !own.list().window_holders(&mut out.card, &mut out.kept) {
+                out.busy_lists += 1;
+            }
+        }
+    }
+    Some(out)
+}
+
 fn line() -> std::sync::MutexGuard<'static, Line> {
     LINE.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -7675,6 +7743,36 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Adds, per window copy (its `Arc` pointer), the clones this list's
+    /// steps hold, and per host object (its `IUnknown` pointer), the
+    /// references the list keeps ([`HostList::keep`]). False while someone
+    /// records into it (nothing is waited for). For the memory line's window
+    /// holders.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn window_holders(
+        &self,
+        clones: &mut std::collections::HashMap<usize, u64>,
+        kept: &mut std::collections::HashMap<usize, u64>,
+    ) -> bool {
+        let Ok(deferred) = self.deferred.try_lock() else {
+            return false;
+        };
+        for step in &deferred.copies {
+            let shadow = match step {
+                Step::Refresh(shadow, ..) | Step::GpuWrite(shadow, ..) => shadow,
+                Step::Placed(placed) => &placed.shadow,
+                _ => continue,
+            };
+            *clones
+                .entry(std::sync::Arc::as_ptr(shadow) as usize)
+                .or_default() += 1;
+        }
+        for object in &deferred.kept {
+            *kept.entry(object.as_raw() as usize).or_default() += 1;
+        }
+        true
     }
 
     /// Whether this is the first time since the reset that the list asks

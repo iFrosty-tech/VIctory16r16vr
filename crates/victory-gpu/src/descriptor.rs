@@ -795,6 +795,48 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// For the memory line's window holders: per window copy (its `Arc`
+/// pointer), the clones the heap buffer pass keeps; per host resource (its
+/// `ID3D12Resource` pointer), the title's slots and our dynamic ones that
+/// keep it; whether the table of heaps was busy (a heap coming or going:
+/// nothing is counted); and how many heaps' passes were running (theirs
+/// are left out). Nothing is waited for but each slot's own lock.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn window_holders() -> (
+    std::collections::HashMap<usize, u64>,
+    std::collections::HashMap<usize, [u64; 2]>,
+    bool,
+    u64,
+) {
+    let (mut pass, mut slots) = (
+        std::collections::HashMap::new(),
+        std::collections::HashMap::new(),
+    );
+    let Ok(heaps) = SHADER_HEAPS.try_read() else {
+        return (pass, slots, true, 0);
+    };
+    let mut busy = 0;
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps are live (removed when dropped).
+        let heap = unsafe { &*(at as *const Heap) };
+        if heap.samplers() {
+            continue;
+        }
+        let Some(Some(host)) = heap.host.get() else {
+            continue;
+        };
+        host.kept_by(&mut slots);
+        match host.buffer_sweep.try_lock() {
+            Ok(sweep) => sweep.holders(&mut pass),
+            // A poisoned lock still holds its ranges, as its other users
+            // find.
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner().holders(&mut pass),
+            Err(std::sync::TryLockError::WouldBlock) => busy += 1,
+        }
+    }
+    (pass, slots, false, busy)
+}
+
 /// Runs `f` with the host heap of the title's largest view heap, if there is
 /// one (nothing is waited for).
 #[cfg(windows)]

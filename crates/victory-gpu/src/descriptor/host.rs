@@ -2925,6 +2925,22 @@ impl HostHeap {
         }
     }
 
+    /// Adds, per host resource a slot keeps (by its COM pointer), how many
+    /// slots keep it: the title's, then our dynamic ones. (A raw twin has no
+    /// entry of its own: its title slot's keeps its resource.) For the
+    /// memory line's window holders.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn kept_by(&self, out: &mut std::collections::HashMap<usize, [u64; 2]>) {
+        use windows::core::Interface;
+        for (index, slot) in self.kept.iter().enumerate() {
+            let slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(resource) = slot.as_ref() {
+                let ours = usize::from(index >= self.count as usize);
+                out.entry(resource.as_raw() as usize).or_default()[ours] += 1;
+            }
+        }
+    }
+
     /// What slot `index` views.
     fn kept_in(&self, index: u32) -> Option<ID3D12Resource> {
         self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner()).clone()

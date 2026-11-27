@@ -2987,6 +2987,347 @@ pub(crate) fn window_use() -> [u64; 8] {
     out
 }
 
+/// The idle time the last sweep used ([`let_go_idle`]), for the memory
+/// line's holders; 0 before the first sweep.
+#[cfg(feature = "diagnostics")]
+static SWEEP_IDLE_MS: AtomicU64 = AtomicU64::new(0);
+
+/// What was counted of one window copy's holders ([`Held::of`]).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, Default)]
+struct Counts {
+    /// The keys it stands under in the table of windows.
+    keys: u64,
+    /// Its `Arc` count.
+    strong: u64,
+    /// Clones the heap buffer pass keeps (one per slot whose range it is).
+    pass: u64,
+    /// Clones the lists of settled flights not given back yet keep (buried).
+    buried: u64,
+    /// Clones the lists of flights still in the line keep.
+    flying: u64,
+    /// Clones kept to compare or bring up to date the card's side (card
+    /// plans, ranges written back, card steps).
+    card: u64,
+    /// Its buffer's COM count, the copy's own included.
+    refs: u64,
+    /// Slots that keep its buffer: the title's (raw twins included: the
+    /// title slot's entry keeps them), then our dynamic ones.
+    slots: [u64; 2],
+    /// References to its buffer that lists in the line keep.
+    list_keeps: u64,
+    /// Nothing asked for it within the idle time.
+    idle: bool,
+}
+
+/// What keeps one window copy from being let go ([`let_go_idle`]).
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Held {
+    /// The heap buffer pass keeps clones of it.
+    pass: bool,
+    /// Buried lists keep clones of it.
+    buried: bool,
+    /// Lists of flights still in the line keep clones of it.
+    flying: bool,
+    /// Card plans, ranges written back or card steps keep clones of it.
+    card: bool,
+    /// Clones none of the above explain: lists being recorded, queued or
+    /// not submitted yet, and their root views.
+    elsewhere: bool,
+    /// Slots of the title's heap keep its buffer.
+    title_slots: bool,
+    /// Our dynamic slots keep its buffer.
+    dynamic_slots: bool,
+    /// Lists in the line keep its buffer ([`crate::host::HostList::keep`]).
+    list_keeps: bool,
+    /// References to its buffer none of the above explain: retired
+    /// resources waiting out the bury lag, per-thread views, keeps of lists
+    /// not in the line.
+    other_refs: bool,
+    /// Something asked for it within the idle time.
+    recent: bool,
+}
+
+#[cfg(feature = "diagnostics")]
+impl Held {
+    fn of(c: Counts) -> Self {
+        let clones = c.keys + c.pass + c.buried + c.flying + c.card;
+        let refs = 1 + c.slots[0] + c.slots[1] + c.list_keeps;
+        Held {
+            pass: c.pass > 0,
+            buried: c.buried > 0,
+            flying: c.flying > 0,
+            card: c.card > 0,
+            elsewhere: c.strong.saturating_sub(clones) > 0,
+            title_slots: c.slots[0] > 0,
+            dynamic_slots: c.slots[1] > 0,
+            list_keeps: c.list_keeps > 0,
+            other_refs: c.refs.saturating_sub(refs) > 0,
+            recent: !c.idle,
+        }
+    }
+
+    /// Nothing keeps it: the next sweep may let it go.
+    fn free(self) -> bool {
+        self == Held::default()
+    }
+
+    /// The heap pass is the only holder of the copy: its clones, and slots
+    /// of the title's heap (which the pass also makes). How recently it was
+    /// asked for is left out: the pass asks again for what it holds.
+    fn by_pass_alone(self) -> bool {
+        let others = Held {
+            pass: false,
+            title_slots: false,
+            recent: false,
+            ..self
+        };
+        self.pass && others.free()
+    }
+}
+
+/// The kinds [`tally`] counts, in its order.
+#[cfg(feature = "diagnostics")]
+const HELD_KINDS: usize = 13;
+
+/// Per kind of holder, how many window copies it keeps and their bytes:
+/// all, the heap pass, buried lists, lists in flight, the card's, clones
+/// elsewhere, the title's slots, dynamic slots, lists' keeps, other
+/// references, asked for lately, free to go, held by the heap pass alone.
+#[cfg(feature = "diagnostics")]
+fn tally(windows: impl Iterator<Item = (Held, u64)>) -> [[u64; 2]; HELD_KINDS] {
+    let mut out = [[0u64; 2]; HELD_KINDS];
+    for (held, len) in windows {
+        let each = [
+            true,
+            held.pass,
+            held.buried,
+            held.flying,
+            held.card,
+            held.elsewhere,
+            held.title_slots,
+            held.dynamic_slots,
+            held.list_keeps,
+            held.other_refs,
+            held.recent,
+            held.free(),
+            held.by_pass_alone(),
+        ];
+        for (sum, _) in out.iter_mut().zip(each).filter(|&(_, on)| on) {
+            sum[0] += 1;
+            sum[1] += len;
+        }
+    }
+    out
+}
+
+/// What [`window_holders`] could not look at (nothing is waited for): the
+/// table of view heaps (no slots and no heap pass counted), heaps whose
+/// pass was running, the line of flights (no lists counted), and lists in
+/// the line being recorded into.
+#[cfg(feature = "diagnostics")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Unseen {
+    pub(crate) heaps: bool,
+    pub(crate) passes: u64,
+    pub(crate) line: bool,
+    pub(crate) lists: u64,
+}
+
+/// For the memory line: what keeps the window copies alive ([`tally`]), the
+/// idle time in ms the test used, and what could not be looked at.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn window_holders() -> ([[u64; 2]; HELD_KINDS], u64, Unseen) {
+    use windows::core::Interface;
+    // The heaps and the line first, without `LOOSE`: the heap pass takes
+    // `LOOSE` while it holds its sweep.
+    let (pass, slots, heaps, passes) = crate::descriptor::window_holders();
+    let line = crate::host::line_holders();
+    let unseen = Unseen {
+        heaps,
+        passes,
+        line: line.is_none(),
+        lists: line.as_ref().map_or(0, |l| l.busy_lists),
+    };
+    let line = line.unwrap_or_default();
+    let idle_ms = match SWEEP_IDLE_MS.load(Ordering::Relaxed) {
+        0 => crate::host::ram_idle_ms(crate::host::available_physical_ram()),
+        ms => ms,
+    };
+    let count =
+        |map: &std::collections::HashMap<usize, u64>, at: usize| map.get(&at).copied().unwrap_or(0);
+    let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
+    let mut keys = std::collections::HashMap::<usize, u64>::new();
+    for s in loose.values() {
+        *keys.entry(Arc::as_ptr(s) as usize).or_default() += 1;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let held = loose
+        .values()
+        .filter(|s| seen.insert(Arc::as_ptr(s) as usize))
+        .map(|s| {
+            let at = Arc::as_ptr(s) as usize;
+            // The COM count first: the cast below holds a reference while
+            // it lives. Lists keep `IUnknown`s, so their keeps are found by
+            // the object's `IUnknown` pointer.
+            let refs = u64::from(crate::host::references(&s.buffer));
+            let unknown = s
+                .buffer
+                .cast::<windows::core::IUnknown>()
+                .map_or(0, |u| u.as_raw() as usize);
+            let held = Held::of(Counts {
+                keys: keys.get(&at).copied().unwrap_or(1),
+                strong: Arc::strong_count(s) as u64,
+                pass: count(&pass, at),
+                buried: count(&line.buried, at),
+                flying: count(&line.flying, at),
+                card: count(&line.card, at),
+                refs,
+                slots: slots
+                    .get(&(s.buffer.as_raw() as usize))
+                    .copied()
+                    .unwrap_or_default(),
+                list_keeps: count(&line.kept, unknown),
+                idle: crate::host::long_ago(s.used.load(Ordering::Relaxed), idle_ms, IDLE_FRAMES),
+            });
+            (held, s.len)
+        });
+    (tally(held), idle_ms, unseen)
+}
+
+#[cfg(all(test, feature = "diagnostics"))]
+mod holder_tests {
+    use super::{Counts, Held, tally};
+
+    /// One key, one clone kept by the heap pass, the buffer kept by the
+    /// copy and one title slot, nothing asked lately: the heap pass alone.
+    #[test]
+    fn a_copy_the_heap_pass_names_is_held_by_the_pass_alone() {
+        let held = Held::of(Counts {
+            keys: 1,
+            strong: 2,
+            pass: 1,
+            refs: 2,
+            slots: [1, 0],
+            idle: true,
+            ..Counts::default()
+        });
+        let pass = Held {
+            pass: true,
+            title_slots: true,
+            ..Held::default()
+        };
+        assert_eq!(held, pass);
+        assert!(held.by_pass_alone());
+        assert!(!held.free());
+    }
+
+    /// Clones of buried lists, of lists in flight and of the card's are
+    /// told apart, and what they do not explain is elsewhere.
+    #[test]
+    fn buried_flying_card_and_other_clones_are_told_apart() {
+        let held = Held::of(Counts {
+            keys: 1,
+            strong: 6,
+            pass: 1,
+            buried: 2,
+            flying: 1,
+            refs: 1,
+            idle: true,
+            ..Counts::default()
+        });
+        let named = Held {
+            pass: true,
+            buried: true,
+            flying: true,
+            elsewhere: true,
+            ..Held::default()
+        };
+        assert_eq!(held, named);
+        assert!(!held.by_pass_alone());
+        let card = Held::of(Counts {
+            keys: 1,
+            strong: 2,
+            card: 1,
+            refs: 1,
+            idle: true,
+            ..Counts::default()
+        });
+        assert_eq!(
+            card,
+            Held {
+                card: true,
+                ..Held::default()
+            }
+        );
+    }
+
+    /// References to the buffer: slots, lists' keeps, and what they do not
+    /// explain (retired, per-thread views); a recent ask is named; a copy
+    /// under two keys counts both as its own.
+    #[test]
+    fn slots_keeps_and_other_references_are_told_apart() {
+        let held = Held::of(Counts {
+            keys: 2,
+            strong: 2,
+            refs: 5,
+            slots: [0, 1],
+            list_keeps: 2,
+            idle: false,
+            ..Counts::default()
+        });
+        let named = Held {
+            dynamic_slots: true,
+            list_keeps: true,
+            other_refs: true,
+            recent: true,
+            ..Held::default()
+        };
+        assert_eq!(held, named);
+        assert!(!held.by_pass_alone());
+    }
+
+    /// Held by nothing and idle: free to go.
+    #[test]
+    fn a_copy_nothing_holds_is_free() {
+        let held = Held::of(Counts {
+            keys: 1,
+            strong: 1,
+            refs: 1,
+            idle: true,
+            ..Counts::default()
+        });
+        assert!(held.free());
+    }
+
+    /// Each copy counts once in every kind that holds it, with its bytes.
+    #[test]
+    fn the_tally_counts_each_copy_in_each_kind() {
+        let pass = Held {
+            pass: true,
+            title_slots: true,
+            ..Held::default()
+        };
+        let both = Held {
+            pass: true,
+            buried: true,
+            list_keeps: true,
+            recent: true,
+            ..Held::default()
+        };
+        let out = tally([(pass, 10), (both, 5), (Held::default(), 1)].into_iter());
+        assert_eq!(out[0], [3, 16]);
+        assert_eq!(out[1], [2, 15]);
+        assert_eq!(out[2], [1, 5]);
+        assert_eq!(out[6], [1, 10]);
+        assert_eq!(out[8], [1, 5]);
+        assert_eq!(out[10], [1, 5]);
+        assert_eq!(out[11], [1, 1]);
+        assert_eq!(out[12], [1, 10]);
+    }
+}
+
 /// Optional byte cap for loose title-window copies, in MiB. Unset or `0`
 /// keeps today's sweep (unset: [`LITTLE_RAM_WINDOW_BUDGET`] where little RAM
 /// limits the budgets). A positive value caps the copies only in the Watch
@@ -3044,6 +3385,10 @@ fn window_victims(entries: &[(u64, u64, usize)], keep: u64) -> Vec<usize> {
     out
 }
 
+/// Frames a window must go unasked before the sweep lets it go, beside its
+/// idle time ([`let_go_idle`]).
+pub(crate) const IDLE_FRAMES: u64 = 4;
+
 /// Kept between sweeps so one sample near a watermark does not toggle the
 /// policy on the next submission.
 static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
@@ -3064,7 +3409,6 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    const IDLE_FRAMES: u64 = 4;
     let budget = window_budget();
     let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
     let mut keep = u64::MAX;
@@ -3085,6 +3429,8 @@ pub(crate) fn let_go_idle() {
             }
         }
     }
+    #[cfg(feature = "diagnostics")]
+    SWEEP_IDLE_MS.store(idle_ms, Ordering::Relaxed);
     let gone: Vec<Arc<Shadow>> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.

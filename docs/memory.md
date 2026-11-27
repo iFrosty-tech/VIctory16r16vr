@@ -128,6 +128,7 @@ the highest value seen for the process figures.
 | `memory map, other private allocations by size` | The rest, grouped by allocation size: the sizes name their owners. |
 | `memory, what holds it: ` | Host lists, their scratch chunks and upload buffers, windows of title memory, our own allocations. |
 | `memory, host lists: ` | Host lists by where they are, and the calls they record (see below). |
+| `memory, window holders: ` | What keeps windows of title memory from the sweep that lets idle ones go. Clones of a window: the heap buffer pass, buried lists (settled flights not given back yet), lists of flights still in the line, the card's plans and steps, and elsewhere (lists being recorded or queued). References to its buffer: slots of the title's heap, our dynamic slots, lists in the line, other references (retired, per-thread views). Then a recent ask. A window may have several holders. "Free to go" is what the next sweep may let go (none with `VICTORY_SWEEP=0`); "held by the heap pass and the title's slots alone" is what nothing else holds. "Left out" names what was busy and not counted. |
 | `memory by category` | The summary by category (approximate and overlapping, not a sum). |
 | `… fps, … ms/frame` | Frame time over the last interval. |
 | `device-removed data` | A lost device. |

@@ -1067,6 +1067,63 @@ fn log_memory() {
         mb(own[3]),
         own[7],
     );
+    // What keeps each window copy from the sweep (`shadow::let_go_idle`): a
+    // copy may have several holders, so the kinds overlap.
+    {
+        let (held, idle_ms, unseen) = crate::shadow::window_holders();
+        let n = |kind: [u64; 2]| format!("{} ({:.0} MB)", kind[0], mb(kind[1]));
+        let [
+            all,
+            pass,
+            buried,
+            flying,
+            card,
+            elsewhere,
+            title,
+            ours,
+            keeps,
+            refs,
+            recent,
+            free,
+            alone,
+        ] = held.map(n);
+        let mut left_out = Vec::new();
+        if unseen.heaps {
+            left_out.push(
+                "the view heaps (a heap was coming or going: no slots, no heap pass)".to_owned(),
+            );
+        }
+        if unseen.passes > 0 {
+            left_out.push(format!(
+                "the heap pass of {} heaps (running)",
+                unseen.passes
+            ));
+        }
+        if unseen.line {
+            left_out.push("the line of flights (busy: no buried or flying lists)".to_owned());
+        }
+        if unseen.lists > 0 {
+            left_out.push(format!(
+                "{} lists in the line (being recorded into)",
+                unseen.lists
+            ));
+        }
+        let left_out = if left_out.is_empty() {
+            String::new()
+        } else {
+            format!("; left out: {}", left_out.join(", "))
+        };
+        tracing::info!(
+            "memory, window holders: of {all} windows outside buffers, clones are held by the heap buffer \
+             pass: {pass}, buried lists: {buried}, lists of flights in the line: {flying}, the card's plans \
+             and steps: {card}, elsewhere (lists being recorded or queued, their root views): {elsewhere}; \
+             their buffers are kept by slots of the title's heap: {title}, our dynamic slots: {ours}, lists \
+             in the line: {keeps}, other references (retired, per-thread views): {refs}; asked for within \
+             {idle_ms} ms or {} frames: {recent}; free to go: {free}; held by the heap pass and the title's \
+             slots alone: {alone}{left_out}",
+            crate::shadow::IDLE_FRAMES,
+        );
+    }
     // Host lists by where they are, and what they recorded (their
     // allocators keep the memory of their largest recording).
     let at: Vec<u64> = crate::host::WHERE.iter().map(|w| w.load(Relaxed)).collect();

@@ -203,6 +203,13 @@ impl Detached {
     pub(crate) fn host(&self) -> &crate::host::HostList {
         &self.host
     }
+
+    /// The draw state the list was recorded with, for the memory line's
+    /// window holders (its root views keep window copies).
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn state(&self) -> &crate::draw::State {
+        &self._state
+    }
 }
 
 /// A host list that has run and waits to be used again, and the bytes of

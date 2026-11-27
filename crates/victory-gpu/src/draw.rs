@@ -452,6 +452,20 @@ impl Drop for State {
 }
 
 impl State {
+    /// Adds, per window copy (its `Arc` pointer), the clones this state's
+    /// root views keep. For the memory line's window holders.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn root_holders(&self, out: &mut std::collections::HashMap<usize, u64>) {
+        let slots = self
+            .root_srv_slots
+            .values()
+            .chain(self.root_uav_slots.values());
+        for shadow in slots.filter_map(|(_, shadow)| shadow.as_ref()) {
+            *out.entry(std::sync::Arc::as_ptr(shadow) as usize)
+                .or_default() += 1;
+        }
+    }
+
     /// The list's submission has run (submissions are waited for): the
     /// dynamic slots its tables were made in are given back, not kept
     /// until the title resets the list. A frame of the opening cutscene
@@ -622,6 +636,18 @@ pub(crate) struct BufferSweep {
 impl Default for BufferSweep {
     fn default() -> Self {
         Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+    }
+}
+
+impl BufferSweep {
+    /// Adds, per window copy (its `Arc` pointer), how many slots' ranges
+    /// keep a clone of it. For the memory line's window holders.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn holders(&self, out: &mut std::collections::HashMap<usize, u64>) {
+        for (shadow, _, _) in self.ranges.ranges() {
+            *out.entry(std::sync::Arc::as_ptr(shadow) as usize)
+                .or_default() += 1;
+        }
     }
 }
 

@@ -623,6 +623,13 @@ impl Taken {
         &self.own.list
     }
 
+    /// The window copies this keeps until it lands, for the memory line's
+    /// window holders.
+    #[cfg(feature = "diagnostics")]
+    pub(super) fn window_copies(&self) -> impl Iterator<Item = &Arc<Shadow>> {
+        self.copied.iter().map(|(shadow, _, _)| shadow)
+    }
+
     /// Whether step `i` of `list` is done by this.
     pub(super) fn takes(&self, list: &HostList, i: usize) -> bool {
         self.steps.contains(&(std::ptr::from_ref(list) as usize, i))
