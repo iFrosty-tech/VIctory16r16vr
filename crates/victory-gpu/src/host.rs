@@ -9169,8 +9169,142 @@ struct Presenter {
     meter: Meter,
     /// Composes a second presented plane over the first ([`crate::compose`]).
     composer: Option<crate::compose::Composer>,
+    /// Puts frames that keep to the interval on the display's refresh
+    /// ([`crate::vblank`]).
+    pacer: crate::vblank::Pacer,
+    /// The display the window is on, and when that was last read.
+    display: Option<Display>,
+    display_read: Option<std::time::Instant>,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+}
+
+/// A display presents go to: its output, its name and its rate.
+struct Display {
+    output: IDXGIOutput,
+    name: [u16; 32],
+    hertz: u32,
+}
+
+/// The display the swap chain's window is on (most of it), with the rate
+/// of its current mode (0 if unknown).
+fn display_of(swap_chain: &IDXGISwapChain3) -> Option<Display> {
+    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
+    // SAFETY: our swap chain; the output's name is NUL-terminated within its
+    // 32 units, and the mode is ours with its size set.
+    unsafe {
+        let output = swap_chain.GetContainingOutput().ok()?;
+        let desc = output.GetDesc().ok()?;
+        let mut mode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let name = PCWSTR(desc.DeviceName.as_ptr());
+        let read = EnumDisplaySettingsW(name, ENUM_CURRENT_SETTINGS, &mut mode).as_bool();
+        Some(Display {
+            output,
+            name: desc.DeviceName,
+            hertz: if read { mode.dmDisplayFrequency } else { 0 },
+        })
+    }
+}
+
+impl Presenter {
+    /// Reads again, once a second, which display the window is on and its
+    /// rate: another one starts the pacing over with its period.
+    fn watch_display(&mut self) {
+        use std::time::{Duration, Instant};
+        let now = Instant::now();
+        if self
+            .display_read
+            .is_some_and(|read| now - read < Duration::from_secs(1))
+        {
+            return;
+        }
+        self.display_read = Some(now);
+        let display = display_of(&self.swap_chain);
+        let key = |d: &Option<Display>| d.as_ref().map(|d| (d.name, d.hertz));
+        if key(&display) != key(&self.display) {
+            use crate::vblank::refreshes_per_frame;
+            let hertz = display.as_ref().map_or(0, |d| d.hertz);
+            let period = crate::vblank::period_of(hertz);
+            self.pacer.display(period);
+            let name = display.as_ref().map(|d| {
+                let end = d.name.iter().position(|&c| c == 0).unwrap_or(d.name.len());
+                String::from_utf16_lossy(&d.name[..end])
+            });
+            let interval = crate::frame::interval();
+            let refreshes = interval
+                .zip(period)
+                .and_then(|(i, p)| refreshes_per_frame(i, p));
+            tracing::info!(
+                display = name.as_deref().unwrap_or("none"),
+                hertz,
+                ?interval,
+                refreshes,
+                "the display presents go to: frames that keep to the interval are put on its refresh, every so many \
+                 refreshes (none: the interval is not a whole number of them, and frames go as they come)"
+            );
+        }
+        self.display = display;
+    }
+}
+
+/// Before a present: when presents are paced ([`crate::vblank`]), waits
+/// for the moment this one is due.
+fn pace(p: &mut Presenter) {
+    use crate::vblank::{Step, sleep_until};
+    use std::time::Instant;
+    if !crate::vblank::on() {
+        p.pacer.let_go();
+        return;
+    }
+    p.watch_display();
+    let was = p.pacer.engaged();
+    let _waiting = crate::timeline::span("the wait for the display's refresh");
+    let interval = crate::frame::interval();
+    let at = match p.pacer.step(Instant::now(), interval) {
+        Step::Now => None,
+        Step::At(at) => Some(at),
+        Step::Vblank { wake } => {
+            if let Some(wake) = wake {
+                sleep_until(wake);
+            }
+            // SAFETY: the output of our window, kept alive by the display.
+            let waited = p
+                .display
+                .as_ref()
+                .map(|d| unsafe { d.output.WaitForVBlank() });
+            match waited {
+                Some(Ok(())) => Some(p.pacer.vblank(Instant::now())),
+                failed => {
+                    static SAID: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if let Some(Err(e)) = failed
+                        && !SAID.swap(true, Ordering::Relaxed)
+                    {
+                        tracing::warn!(error = %e, "no wait for the display's vblank: frames go as they come");
+                    }
+                    p.pacer.let_go();
+                    None
+                }
+            }
+        }
+    };
+    if let Some(at) = at {
+        sleep_until(at);
+    }
+    match (was, p.pacer.engaged()) {
+        (false, true) => tracing::info!(
+            refreshes = p.pacer.refreshes(),
+            period_ms = p.pacer.period().map_or(0.0, |d| d.as_secs_f64() * 1e3),
+            "presents put on the display's refresh: each frame is shown for this many refreshes"
+        ),
+        (true, false) => tracing::info!(
+            "presents go as they come again: a frame missed its refresh, or the interval changed"
+        ),
+        _ => {}
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -9869,6 +10003,7 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            pace(p);
             let mut showing = crate::timeline::span("the host's Present");
             let status = p.swap_chain.Present(0, DXGI_PRESENT(0));
             showing.next("the frame meter");
@@ -9930,6 +10065,9 @@ impl Host {
                 hwnd,
                 meter: Meter::new(),
                 composer: None,
+                pacer: crate::vblank::Pacer::default(),
+                display: None,
+                display_read: None,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })
