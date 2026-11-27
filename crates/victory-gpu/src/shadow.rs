@@ -5611,6 +5611,60 @@ pub(crate) fn find_any(address: u64, len: u64) -> Option<Arc<Shadow>> {
     lookup(address, len, true)
 }
 
+/// The copy [`find`] gives for `[address, address + len)`, if it is made
+/// already; nothing is made, and nothing is noted as asked for. The heap
+/// buffer pass asks it once its copy budget is spent (`draw.rs`): a slot
+/// whose copy is there costs nothing new. A window [`find`] would make in
+/// place or in the card's memory is not there either.
+pub(crate) fn find_made(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let end = address.checked_add(len.max(1))?;
+    {
+        let map = buffers_read();
+        if let Some((_, entry)) = map
+            .range(..=(address, usize::MAX))
+            .rev()
+            .take(64)
+            .find(|(_, e)| e.end >= end)
+        {
+            return entry.shadow.clone();
+        }
+    }
+    let unsized_ask = len <= 1;
+    let map = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    // The window `loose` would hand out (an ask that takes any window is
+    // not one of these: that is `find_any`).
+    let key = if unsized_ask && tails() {
+        let (cell, _) = window_of(address, end, WINDOW);
+        let there = map
+            .range((cell, 0)..=(address, u64::MAX))
+            .map(|(key, _)| *key);
+        longest_tail(there, address, end)?
+    } else {
+        window_of(address, end, if unsized_ask { WINDOW } else { window() })
+    };
+    map.get(&key).cloned()
+}
+
+thread_local! {
+    /// [`made_here`].
+    static MADE_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The bytes of the PC's memory the calling thread has taken for new host
+/// copies of title buffers and windows ([`lookup`], [`loose`]) since it
+/// began. The heap buffer pass reads it before and after it makes a slot,
+/// for its copy budget (`draw.rs`); per thread, so what other threads make
+/// meanwhile is not counted in. A copy in place, or in card memory the CPU
+/// maps, takes none.
+pub(crate) fn made_here() -> u64 {
+    MADE_HERE.with(std::cell::Cell::get)
+}
+
+/// The calling thread took `bytes` for a new copy ([`made_here`]).
+fn took(bytes: u64) {
+    MADE_HERE.with(|made| made.set(made.get().wrapping_add(bytes)));
+}
+
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.
 pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let end = address.checked_add(len.max(1))?;
@@ -5674,6 +5728,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             return entry.shadow.clone();
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
+        took(size);
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
@@ -6025,6 +6080,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
         return Some(shadow);
     }
     let (buffer, data) = host()?.shared_buffer(len)?;
+    took(len);
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x}"));
     // With room for windows on the card (`window_card_most`): shaders get a
     // buffer there, and the one just made is the CPU's side.

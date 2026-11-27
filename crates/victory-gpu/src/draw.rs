@@ -631,11 +631,20 @@ pub(crate) struct BufferSweep {
     ranges: HeapRanges<std::sync::Arc<crate::shadow::Shadow>>,
     // Last refresh frame and covered interval for throttled, unwatched copies.
     unwatched: std::collections::HashMap<u64, (u64, u64, u64)>,
+    /// Slots the last pass held back over its copy budget ([`CopyBudget`]):
+    /// still as the title's write left them (null), and looked at again by
+    /// the next pass.
+    deferred: Vec<u32>,
 }
 
 impl Default for BufferSweep {
     fn default() -> Self {
-        Self { passes: 0, ranges: HeapRanges(Vec::new()), unwatched: Default::default() }
+        Self {
+            passes: 0,
+            ranges: HeapRanges(Vec::new()),
+            unwatched: Default::default(),
+            deferred: Vec::new(),
+        }
     }
 }
 
@@ -648,6 +657,287 @@ impl BufferSweep {
             *out.entry(std::sync::Arc::as_ptr(shadow) as usize)
                 .or_default() += 1;
         }
+    }
+}
+
+/// The bytes of new host copies (windows of title memory and title
+/// buffers' copies, in the PC's memory) one heap buffer pass may make, and
+/// the RAM band that chose it if one did; `None`: no cap.
+///
+/// The pass's first full sweep made a copy for every buffer view the title
+/// had written while loading: 1,786 MB of copies in 4.6 s in run 5 on a
+/// 16 GB PC (`odd/reports/gpu-device-reset-16gb.md`), more than the free
+/// RAM, and the card was lost while the PC paged. A sweep that lets copies
+/// go afterwards cannot catch such a burst: only making less can.
+fn heap_pass_budget() -> (Option<u64>, Option<crate::host::RamBand>) {
+    static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let asked = ASKED.get_or_init(|| std::env::var("VICTORY_HEAP_PASS_MB").ok());
+    let mut sampled = None;
+    let budget = pass_budget_for(
+        asked.as_deref(),
+        crate::residency::limited_host_ram(),
+        || {
+            let band = pass_band();
+            sampled = Some(band);
+            band
+        },
+    );
+    (budget, sampled)
+}
+
+/// `VICTORY_HEAP_PASS_MB` (`asked`, in MiB): `0` no cap; a number, that
+/// many MiB in every RAM band and on any PC; unset or not a number, where
+/// little RAM limits the budgets (`limited`), by the RAM band (`band`,
+/// asked only then): 256 MiB in Calm, 128 in Watch, 32 in High, a trickle;
+/// elsewhere no cap, as before.
+fn pass_budget_for(
+    asked: Option<&str>,
+    limited: bool,
+    band: impl FnOnce() -> crate::host::RamBand,
+) -> Option<u64> {
+    use crate::host::RamBand;
+    match asked.and_then(|v| v.trim().parse::<u64>().ok()) {
+        Some(0) => None,
+        Some(mb) => Some(mb.saturating_mul(1 << 20)),
+        None if limited => Some(match band() {
+            RamBand::Calm => 256 << 20,
+            RamBand::Watch => 128 << 20,
+            RamBand::High => 32 << 20,
+        }),
+        None => None,
+    }
+}
+
+/// The RAM band for the heap pass's budget, sampled at each pass that asks
+/// (once a frame at most), by the rule the sweep of idle windows uses
+/// (`crate::host::ram_band`); kept from pass to pass for its watermarks. A
+/// sample that fails keeps the band it had.
+fn pass_band() -> crate::host::RamBand {
+    static BAND: std::sync::Mutex<crate::host::RamBand> =
+        std::sync::Mutex::new(crate::host::RamBand::Calm);
+    let mut band = BAND.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample() {
+        *band = crate::host::ram_band(*band, working, private, free, commit, total, limit);
+    }
+    *band
+}
+
+/// The bytes of new host copies a heap buffer pass may still make, shared
+/// by the threads that look at its slots ([`heap_pass_budget`]).
+///
+/// shortcut: a thread asks whether the budget is spent before it makes a
+/// slot, and a copy is made whole, so the pass makes up to about one copy
+/// per thread past the budget (four threads, `VICTORY_VIEW_THREADS`): a
+/// window of 1 to 4 MiB, or a title buffer's whole copy, which may be
+/// larger than the budget itself.
+struct CopyBudget {
+    most: Option<u64>,
+    spent: AtomicU64,
+}
+
+impl CopyBudget {
+    fn new(most: Option<u64>) -> Self {
+        Self {
+            most,
+            spent: AtomicU64::new(0),
+        }
+    }
+
+    /// Makes a slot (`make`, which says the bytes of the new copies it made)
+    /// unless the budget is spent and the copy its view is made on is not
+    /// there yet (`there`, asked only then): `None`, the slot is held back.
+    /// A slot whose copy is there costs nothing new and is made as before.
+    fn run<T>(&self, there: impl FnOnce() -> bool, make: impl FnOnce() -> (T, u64)) -> Option<T> {
+        if let Some(most) = self.most
+            && self.spent.load(Ordering::Relaxed) >= most
+            && !there()
+        {
+            return None;
+        }
+        let (out, bytes) = make();
+        if bytes > 0 {
+            self.spent.fetch_add(bytes, Ordering::Relaxed);
+        }
+        Some(out)
+    }
+
+    /// The bytes of new copies made so far.
+    fn spent(&self) -> u64 {
+        self.spent.load(Ordering::Relaxed)
+    }
+}
+
+/// The slots a pass looks at: those the pass before held back over its copy
+/// budget (`deferred`) first and each once, whatever else this pass looks
+/// at, then `slots` as they come, less those.
+fn with_deferred(mut deferred: Vec<u32>, slots: Vec<u32>) -> Vec<u32> {
+    if deferred.is_empty() {
+        return slots;
+    }
+    deferred.sort_unstable();
+    deferred.dedup();
+    let mut out = deferred.clone();
+    out.extend(
+        slots
+            .into_iter()
+            .filter(|slot| deferred.binary_search(slot).is_err()),
+    );
+    out
+}
+
+/// Says, at most once a second, that a heap buffer pass held slots back
+/// over its copy budget: how many (`deferred`; the next pass looks at them
+/// again), how many the pass before had held back (`before`), the bytes of
+/// new copies it made, its budget and the RAM band that chose it ("set"
+/// when `VICTORY_HEAP_PASS_MB` did).
+fn log_deferred(
+    deferred: usize,
+    before: usize,
+    made: u64,
+    budget: Option<u64>,
+    band: Option<crate::host::RamBand>,
+) {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = crate::host::now_ms().max(1);
+    let last = LAST.load(Ordering::Relaxed);
+    let due = last == 0 || now >= last + 1000;
+    if !due
+        || LAST
+            .compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+    {
+        return;
+    }
+    let band = match band {
+        Some(crate::host::RamBand::Calm) => "calm",
+        Some(crate::host::RamBand::Watch) => "watch",
+        Some(crate::host::RamBand::High) => "high",
+        None => "set",
+    };
+    tracing::info!(
+        deferred,
+        before,
+        made_mb = made >> 20,
+        budget_mb = budget.unwrap_or(0) >> 20,
+        band,
+        "heap pass: slots deferred over the copy budget"
+    );
+}
+
+#[cfg(test)]
+mod heap_pass_budget_tests {
+    use super::{CopyBudget, pass_budget_for, with_deferred};
+    use crate::host::RamBand;
+
+    const MIB: u64 = 1 << 20;
+
+    /// Where little RAM limits the budgets, a pass makes 256 MiB of new
+    /// copies in the Calm band, 128 in Watch and 32 in High;
+    /// `VICTORY_HEAP_PASS_MB` sets that many MiB in every band and on any
+    /// PC, `0` none; elsewhere, unset, there is no cap.
+    #[test]
+    fn the_heap_pass_budget_follows_the_ram_band_where_little_ram_limits_the_budgets() {
+        let bands = [RamBand::Calm, RamBand::Watch, RamBand::High];
+        for (band, mb) in bands.into_iter().zip([256, 128, 32]) {
+            assert_eq!(
+                pass_budget_for(None, true, || band),
+                Some(mb * MIB),
+                "{band:?}"
+            );
+            assert_eq!(
+                pass_budget_for(Some("many"), true, || band),
+                Some(mb * MIB),
+                "{band:?}"
+            );
+            assert_eq!(pass_budget_for(None, false, || band), None, "{band:?}");
+            for limited in [true, false] {
+                assert_eq!(
+                    pass_budget_for(Some(" 64 "), limited, || band),
+                    Some(64 * MIB),
+                    "{band:?}"
+                );
+                assert_eq!(
+                    pass_budget_for(Some("0"), limited, || band),
+                    None,
+                    "{band:?}"
+                );
+            }
+        }
+    }
+
+    /// One pass over `slots` (slot, whether its copy is there, the bytes a
+    /// new one takes) after the pass before held back `deferred`: the
+    /// slots made, and those held back, in the order looked at.
+    fn pass(
+        most: Option<u64>,
+        slots: &[(u32, bool, u64)],
+        deferred: Vec<u32>,
+    ) -> (Vec<u32>, Vec<u32>) {
+        let budget = CopyBudget::new(most);
+        let (mut made, mut held) = (Vec::new(), Vec::new());
+        for slot in with_deferred(deferred, slots.iter().map(|s| s.0).collect()) {
+            let &(_, there, bytes) = slots
+                .iter()
+                .find(|s| s.0 == slot)
+                .expect("a slot of the pass");
+            match budget.run(|| there, || ((), if there { 0 } else { bytes })) {
+                Some(()) => made.push(slot),
+                None => held.push(slot),
+            }
+        }
+        (made, held)
+    }
+
+    /// Once a pass has made its budget's bytes of new copies, a slot whose
+    /// copy would be new is held back (a copy that is there costs nothing
+    /// and is made), and the next pass looks at it first, once, whether or
+    /// not the title wrote it again.
+    #[test]
+    fn over_the_copy_budget_slots_whose_copy_is_new_wait_for_the_next_pass() {
+        let first = [
+            (1, false, 4),
+            (2, false, 4),
+            (3, false, 4),
+            (4, true, 0),
+            (5, false, 4),
+        ];
+        assert_eq!(
+            pass(Some(10), &first, Vec::new()),
+            (vec![1, 2, 3, 4], vec![5])
+        );
+        let next = [(6, false, 4), (5, false, 4)];
+        assert_eq!(pass(Some(4), &next, vec![5]), (vec![5], vec![6]));
+    }
+
+    /// Where no cap applies, every slot is made, in the order the pass
+    /// gives, as before; none is held back and nothing asks whether a copy
+    /// is there.
+    #[test]
+    fn without_a_cap_every_slot_is_made_and_none_waits() {
+        let slots = [
+            (3, false, 1 << 30),
+            (1, false, 1 << 30),
+            (3, false, 1 << 30),
+            (2, true, 0),
+        ];
+        let budget = CopyBudget::new(None);
+        for &(_, _, bytes) in &slots {
+            assert_eq!(
+                budget.run(
+                    || unreachable!("asked whether a copy is there"),
+                    || ((), bytes)
+                ),
+                Some(())
+            );
+        }
+        assert_eq!(
+            with_deferred(Vec::new(), vec![3, 1, 3, 2]),
+            vec![3, 1, 3, 2]
+        );
+        assert_eq!(
+            pass(None, &slots, Vec::new()),
+            (vec![3, 1, 3, 2], Vec::new())
+        );
     }
 }
 
@@ -891,7 +1181,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     // released resource goes stale without a write, and a slot written
     // before its memory had a host copy is only made then.
     let mut kept = host.buffer_sweep.lock().unwrap_or_else(|e| e.into_inner());
-    let BufferSweep { passes, ranges, unwatched } = &mut *kept;
+    let BufferSweep {
+        passes,
+        ranges,
+        unwatched,
+        deferred,
+    } = &mut *kept;
     let changed = host.buffer_changes();
     let all = *passes == 0 || (*passes % HEAP_ROUND == 0 && !heap_spread());
     let slots = if all {
@@ -908,6 +1203,12 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         changed
     };
     *passes += 1;
+    // Slots the last pass held back over its copy budget, first.
+    let before = std::mem::take(deferred);
+    let held_before = before.len();
+    let slots = with_deferred(before, slots);
+    let (most, band) = heap_pass_budget();
+    let budget = CopyBudget::new(most);
     // Whether the device was there before the pass: a view that removes
     // it is named below.
     static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -926,12 +1227,8 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
     let heap = Shared(heap);
     // What a slot of the title's shows: its copy and range, and whether it is
     // an unordered view.
-    let look = |index: u32| {
-        // A draw's table's: the draw brings what it reads up to date.
-        if host.copied_tabled(index, frame) {
-            return None;
-        }
-        let view = host.mirror(index, heap.handle(index)?, true)?;
+    let shows = |index: u32, handle: u64| {
+        let view = host.mirror(index, handle, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
         let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
@@ -941,6 +1238,27 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
         Some(((shadow, address, address + len), written))
+    };
+    // The same, under the copy budget: `None` for a slot held back, which
+    // stays as the title's write left it (null) until a later pass.
+    let look = |index: u32| {
+        // A draw's table's: the draw brings what it reads up to date.
+        if host.copied_tabled(index, frame) {
+            return Some(None);
+        }
+        let Some(handle) = heap.handle(index) else {
+            return Some(None);
+        };
+        // (Whether its copy is there is asked without making one.)
+        let there = || {
+            crate::descriptor::view(handle)
+                .is_none_or(|view| crate::descriptor::host::copy_ready(&view))
+        };
+        budget.run(there, || {
+            let made = crate::shadow::made_here();
+            let shown = shows(index, handle);
+            (shown, crate::shadow::made_here().wrapping_sub(made))
+        })
     };
     // Some slots at a time, on several threads.
     const AT_A_TIME: usize = 256;
@@ -963,7 +1281,16 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         }
         let _ = found[n].set(looked);
     });
-    for (index, shows) in found.into_iter().filter_map(std::sync::OnceLock::into_inner).flatten() {
+    for (index, looked) in found
+        .into_iter()
+        .filter_map(std::sync::OnceLock::into_inner)
+        .flatten()
+    {
+        let Some(shows) = looked else {
+            ranges.set(index, None);
+            deferred.push(index);
+            continue;
+        };
         let range = shows.map(|(range, written)| {
             if written {
                 unordered.push(range.clone());
@@ -971,6 +1298,9 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
             range
         });
         ranges.set(index, range);
+    }
+    if !deferred.is_empty() {
+        log_deferred(deferred.len(), held_before, budget.spent(), most, band);
     }
     if crate::picked::on() {
         crate::picked::shown(unordered, all);

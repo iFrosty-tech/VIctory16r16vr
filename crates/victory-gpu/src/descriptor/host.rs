@@ -3700,6 +3700,37 @@ pub(crate) fn buffer_copy(view: &View) -> Option<(std::sync::Arc<crate::shadow::
     Some((view_home(shadow, address, len, view_elements(view)?), address, len))
 }
 
+/// Whether the host copies that making a slot of `view` ([`make`]) and
+/// [`buffer_copy`] find are made already, so neither makes one. Looked up
+/// without making any ([`crate::shadow::find_made`]), by the same ranges:
+/// the slot and the pass must name the same copy. True for a view that
+/// needs no copy of title memory (a texture's, a sampler's).
+/// shortcut: a copy of a view's own bytes ([`view_home`]) is not asked
+/// about; it is made as before.
+pub(crate) fn copy_ready(view: &View) -> bool {
+    let made = |address: u64, len: u64| crate::shadow::find_made(address, len).is_some();
+    if let &View::Constant(address, size) = view {
+        return made(address, u64::from(size));
+    }
+    // What `make` finds the copy by: the whole buffer.
+    let extent = buffer_extent(view);
+    if extent.is_some_and(|(base, width)| !made(base, width)) {
+        return false;
+    }
+    // What `buffer_copy` finds it by, where that is another range.
+    let Some((address, len)) = buffer_range(view).filter(|&(_, len)| len > 0) else {
+        return true;
+    };
+    match extent {
+        Some((base, width))
+            if view_extent() && address >= base && address - base < width.max(1) =>
+        {
+            true
+        }
+        _ => made(address, len),
+    }
+}
+
 /// [`buffer_range`] of an unordered access view of memory at `base`.
 fn unordered_range(base: u64, words: &[u32; 10]) -> Option<(u64, u64)> {
     let desc = uav_desc(words);

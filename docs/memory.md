@@ -48,7 +48,18 @@ keep the old windows. Idle windows are let go with a budget of 256 MiB
 (`VICTORY_WINDOW_BUDGET_MB`, `0`: none): with a working set of half the RAM
 or more they go after 2 s instead of 5 to 10 s (with 2 GiB or more free), the
 newest 128 MiB kept; with a quarter, up to 256 MiB of them stay that would
-have gone. Pipelines are made by at most 4 workers instead of two thirds of
+have gone. A pass over the buffer views of the title's heap makes about
+256 MiB of new host copies (windows and title buffers' copies), 128 MiB in the
+sweep's Watch band and 32 MiB in its High band
+(`crates/victory-gpu/src/draw.rs`, `pass_budget_for`; it can go over by
+one copy per thread that looks at slots, and a title buffer's copy is made
+whole): its first pass made 1.8 GB of copies in under 5 s on a 16 GB PC. Past that, a slot whose copy
+would be new stays null and the next pass looks at it again; nothing is let
+go to keep the budget. While a place loads, a shader that picks such a slot
+reads zeros for a frame or a few: wrong geometry or pixels for a moment, and
+in rare cases a hang where the data steers the shader.
+`VICTORY_HEAP_PASS_MB` sets the budget (below).
+Pipelines are made by at most 4 workers instead of two thirds of
 the logical cores (10 on 16 threads), besides the 2 that make passes over the
 screen; a quarter of them (so 1) may make the slow ones no draw has asked
 for yet. `VICTORY_PIPELINE_WORKERS` still sets any number, and with it the
@@ -86,6 +97,13 @@ relying on it.
   kept, for `victory warm --used`. It wins over `VICTORY_EARLY_ALL=1`, which
   the log then says is ignored. The log's `title pipelines listed for an
   early start, which is off` line says it is set.
+- `VICTORY_HEAP_PASS_MB=<n>`: a pass over the buffer views of the title's
+  heap makes about `n` MiB of new host copies, in every RAM band and on any
+  PC; `0`: no cap, as on a larger PC (`crates/victory-gpu/src/draw.rs`,
+  `pass_budget_for`). Lower, a loading burst's copies are spread over more
+  frames and more slots read as zeros meanwhile; `0` on a smaller PC makes
+  them all at once, as before. The `heap pass: slots deferred over the copy
+  budget` line says when slots wait.
 
 ## Running
 
@@ -130,6 +148,7 @@ the highest value seen for the process figures.
 | `memory, host lists: ` | Host lists by where they are, and the calls they record (see below). |
 | `memory, window holders: ` | What keeps windows of title memory from the sweep that lets idle ones go. Clones of a window: the heap buffer pass, buried lists (settled flights not given back yet), lists of flights still in the line, the card's plans and steps, and elsewhere (lists being recorded or queued). References to its buffer: slots of the title's heap, our dynamic slots, lists in the line, other references (retired, per-thread views). Then a recent ask. A window may have several holders. "Free to go" is what the next sweep may let go (none with `VICTORY_SWEEP=0`); "held by the heap pass and the title's slots alone" is what nothing else holds. "Left out" names what was busy and not counted. |
 | `memory by category` | The summary by category (approximate and overlapping, not a sum). |
+| `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did). Such lines for many seconds in a row mean slots read as zeros that long. |
 | `… fps, … ms/frame` | Frame time over the last interval. |
 | `device-removed data` | A lost device. |
 
