@@ -14,6 +14,10 @@
 //! once); unset, the title's interval as before. The loader gives the title
 //! the matching frame rate too (`victory_loader::frame_rate`), as the title
 //! would otherwise keep to its 30 with a limiter of its own.
+//!
+//! The clock is not tied to the display's vblank: frames that keep to the
+//! interval are put on it at the present instead (`crate::vblank`,
+//! `VICTORY_VBLANK_PACING=0` to turn that off).
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::sync::Mutex;
@@ -106,6 +110,14 @@ pub(crate) extern "system" fn schedule(
     _flags: u32,
 ) -> HRESULT {
     S_OK
+}
+
+/// The interval the clock ticks at (the title's, or the one asked for), once
+/// a wait or the title has started it; zero for no wait. Presents are paced
+/// on the display's refresh by it (`crate::vblank`).
+#[cfg(windows)]
+pub(crate) fn interval() -> Option<Duration> {
+    clock().as_ref().map(|c| c.interval)
 }
 
 /// Frames begun so far (frame waits that ended).
