@@ -1088,6 +1088,11 @@ pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
 
+/// Tests: the debug layer's messages [`Host::log_messages`] moved into the
+/// log (id, text), whichever thread moved them.
+#[cfg(test)]
+static MESSAGES_SEEN: Mutex<Vec<(i32, String)>> = Mutex::new(Vec::new());
+
 /// The host GPU, created on first use; `None` without one (a run then
 /// behaves as before: nothing executes).
 pub(crate) fn host() -> Option<&'static Host> {
@@ -6703,6 +6708,14 @@ impl Host {
         text
     }
 
+    /// The debug layer's messages moved into our log so far ([`MESSAGES_SEEN`]),
+    /// after moving those still stored; emptied.
+    #[cfg(test)]
+    pub(crate) fn messages_seen(&self) -> Vec<(i32, String)> {
+        self.log_messages();
+        std::mem::take(&mut *MESSAGES_SEEN.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+
     /// Moves the debug layer's messages into our log; returns the first
     /// error among them.
     pub(crate) fn log_messages(&self) -> Option<String> {
@@ -6726,6 +6739,11 @@ impl Host {
                     let text = String::from_utf8_lossy(text);
                     let text = text.trim_end_matches('\0');
                     tracing::warn!(id = m.ID.0, severity = m.Severity.0, "D3D12: {text}");
+                    #[cfg(test)]
+                    MESSAGES_SEEN
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((m.ID.0, text.to_owned()));
                     if m.Severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0 && first_error.is_none() {
                         first_error = Some(text.to_owned());
                     }

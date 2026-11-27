@@ -254,9 +254,18 @@ impl HostList {
         let at = to.offset(dst as u64);
         // What the title's CPU wrote around and under it so far goes first.
         to.refresh(self, dst as u64, len as u64);
-        // SAFETY (both): an open list; live buffers (the list holds the
-        // copies and its scratch memory), ranges inside them.
+        // SAFETY (all): an open list; live buffers (the list holds the
+        // copies and its scratch memory), ranges inside them. The copy's
+        // destination is promoted from the common state by the copy and is
+        // put back in it after (debug layer id 538 in the device-reset runs:
+        // a later list of the same call binds it for shaders to read), as
+        // `card_steps::record` does.
         unsafe { wait_for_all(host, &self.list) };
+        let (common, source, dest) = (
+            D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+        );
         match (&own, &scratch) {
             (Some(from), _) => {
                 from.refresh(self, src as u64, len as u64);
@@ -267,17 +276,39 @@ impl HostList {
                     };
                     unsafe {
                         self.list.CopyBufferRegion(&between, 0, &from.buffer, offset, len as u64);
-                        self.list.ResourceBarrier(&[transition(&between, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                        // A buffer read by a copy cannot be promoted to
+                        // be written: it goes there by a barrier.
+                        self.list.ResourceBarrier(&[
+                            transition(&between, dest, source),
+                            transition(&to.buffer, source, dest),
+                        ]);
                         wait_for_all(host, &self.list);
                         self.list.CopyBufferRegion(&to.buffer, at, &between, 0, len as u64);
+                        self.list
+                            .ResourceBarrier(&[transition(&to.buffer, dest, common)]);
                     }
                 } else {
-                    unsafe { self.list.CopyBufferRegion(&to.buffer, at, &from.buffer, offset, len as u64) };
+                    unsafe {
+                        self.list.CopyBufferRegion(
+                            &to.buffer,
+                            at,
+                            &from.buffer,
+                            offset,
+                            len as u64,
+                        );
+                        // The source stays as promoted: a read state, maybe
+                        // more than the copy's if shaders read it earlier in
+                        // the list, which reads of later lists can share.
+                        self.list
+                            .ResourceBarrier(&[transition(&to.buffer, dest, common)]);
+                    }
                 }
                 STATS[2].fetch_add(1, Ordering::Relaxed);
             }
             (None, Some((from, offset, _))) => unsafe {
                 self.list.CopyBufferRegion(&to.buffer, at, from, *offset, len as u64);
+                self.list
+                    .ResourceBarrier(&[transition(&to.buffer, dest, common)]);
             },
             (None, None) => return false,
         }

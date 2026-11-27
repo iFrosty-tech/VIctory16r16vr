@@ -1289,4 +1289,104 @@ mod tests {
             }
         }
     }
+
+    /// A compute read of `buffer` as a root view, as the compare list
+    /// (`card_before`) does.
+    fn read_as_root_view(host: &Host, list: &HostList, buffer: &ID3D12Resource) {
+        let pass = pass(host).expect("the pass");
+        let (other, _) = host.shared_buffer(1 << 16).unwrap();
+        let (found, _) = host.shared_buffer(1 << 16).unwrap();
+        // SAFETY: an open list; live buffers, kept by the list.
+        unsafe {
+            list.list.SetComputeRootSignature(&pass.root);
+            list.list.SetPipelineState(&pass.pso);
+            list.list
+                .SetComputeRootUnorderedAccessView(3, found.GetGPUVirtualAddress());
+            list.list
+                .SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress());
+            list.list
+                .SetComputeRootShaderResourceView(2, other.GetGPUVirtualAddress());
+            let constants = [0u32, 16, 0, 0, 0];
+            list.list
+                .SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
+            list.list.Dispatch(1, 1, 1);
+        }
+        list.keep(&other);
+        list.keep(&found);
+    }
+
+    /// Every byte of the copy brought up to date and landed.
+    fn all_there(host: &Host, start: usize, shadow: &std::sync::Arc<Shadow>) -> HostList {
+        let all = host.new_list().unwrap();
+        shadow.refresh(&all, start as u64, LEN as u64);
+        all.close();
+        host.execute_own(&all);
+        settle_now(WHY_SYNC);
+        all
+    }
+
+    /// The debug layer's messages so far, those it was asked for; the tests
+    /// below want it (`--features diagnostics`, `VICTORY_D3D12_DEBUG=1`).
+    fn debug_messages(host: &Host) -> Vec<(i32, String)> {
+        assert!(host.messages.is_some(), "the debug layer is on");
+        host.messages_seen()
+    }
+
+    /// The 16 GB plan's T16.1 (debug layer id 538 in the device-reset runs):
+    /// a copy placed in a list puts its destination back in the common
+    /// state, so a later list of the same call can bind it for shaders to
+    /// read.
+    #[test]
+    #[ignore = "wants --features diagnostics, VICTORY_D3D12_DEBUG=1 VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    fn a_placed_copys_destination_is_read_by_the_next_list_of_its_call() {
+        let Some(host) = host() else {
+            return;
+        };
+        let (title, start, shadow) = title_of(0x9a00, true, LEN);
+        let all = all_there(host, start, &shadow);
+        debug_messages(host);
+        title[0..64].fill(3);
+        let copying = host.new_list().unwrap();
+        assert!(copying.place_copy(start + 0x10000, start, 64), "placed");
+        copying.close();
+        let reading = host.new_list().unwrap();
+        read_as_root_view(host, &reading, &shadow.buffer);
+        reading.close();
+        host.execute(&[&copying, &reading]);
+        settle_now(WHY_SYNC);
+        assert_eq!(debug_messages(host), vec![]);
+        drop((all, copying, reading));
+    }
+
+    /// T16.1's verifier: a source shaders read earlier in the same list is in
+    /// a read state of its own when it is copied at its place, so no barrier
+    /// may assume it is in the copy's (debug layer id 527).
+    #[test]
+    #[ignore = "wants --features diagnostics, VICTORY_D3D12_DEBUG=1 VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    fn a_source_read_before_its_placed_copy_keeps_its_read_state() {
+        let Some(host) = host() else {
+            return;
+        };
+        const S: usize = 0x20000;
+        let (_to, start, dest) = title_of(0x9b00, true, LEN);
+        let (_from, start2, src) = title_of(0x9c00, true, LEN);
+        let lists = [all_there(host, start, &dest), all_there(host, start2, &src)];
+        // Shaders write the source, so the copy is from its card side.
+        let written = host.new_list().unwrap();
+        src.refresh(&written, (start2 + S) as u64, 64);
+        src.gpu_writes(&written, (start2 + S) as u64, 64);
+        write(host, &written, &src, S, &[7; 64]);
+        written.close();
+        host.execute_own(&written);
+        settle_now(WHY_SYNC);
+        debug_messages(host);
+        let list = host.new_list().unwrap();
+        read_as_root_view(host, &list, &src.buffer);
+        assert!(list.place_copy(start + 0x10000, start2 + S, 64), "placed");
+        list.close();
+        host.execute_own(&list);
+        settle_now(WHY_SYNC);
+        assert_eq!(debug_messages(host), vec![]);
+        drop((lists, written, list));
+    }
 }
