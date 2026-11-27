@@ -48,7 +48,12 @@ keep the old windows. Idle windows are let go with a budget of 256 MiB
 (`VICTORY_WINDOW_BUDGET_MB`, `0`: none): with a working set of half the RAM
 or more they go after 2 s instead of 5 to 10 s (with 2 GiB or more free), the
 newest 128 MiB kept; with a quarter, up to 256 MiB of them stay that would
-have gone.
+have gone. Pipelines are made by at most 4 workers instead of two thirds of
+the logical cores (10 on 16 threads), besides the 2 that make passes over the
+screen; a quarter of them (so 1) may make the slow ones no draw has asked
+for yet. `VICTORY_PIPELINE_WORKERS` still sets any number, and with it the
+slow ones keep a larger PC's quarter
+(`crates/victory-gpu/src/pipeline/make.rs`, `worker_count`).
 The bury lag stays 64 and the spare scratch 1 GiB: both guard against device
 losses. Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number

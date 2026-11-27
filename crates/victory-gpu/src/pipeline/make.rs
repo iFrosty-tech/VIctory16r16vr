@@ -286,9 +286,29 @@ fn slow_limit() -> usize {
         if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
             usize::MAX
         } else {
-            (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
+            let processors = std::thread::available_parallelism().map_or(2, |n| n.get());
+            slow_limit_for(
+                asked_workers(),
+                processors,
+                crate::residency::limited_host_ram(),
+            )
         }
     })
+}
+
+/// A quarter of the workers [`worker_count`] gives without `asked`, as
+/// before, with the budgets of a smaller PC (`limited`) only while nothing
+/// is `asked`: `VICTORY_PIPELINE_WORKERS` sets the workers, and keeps the
+/// slow limit of a larger PC with them.
+fn slow_limit_for(asked: Option<usize>, processors: usize, limited: bool) -> usize {
+    (worker_count(None, processors, limited && asked.is_none()) / 4).max(1)
+}
+
+/// `VICTORY_PIPELINE_WORKERS`, if it is a number.
+fn asked_workers() -> Option<usize> {
+    std::env::var("VICTORY_PIPELINE_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
 }
 
 struct Queue {
@@ -400,27 +420,38 @@ fn next(screens_only: bool) -> Arc<Pending> {
 }
 
 /// How many workers make pipelines: `asked` (`VICTORY_PIPELINE_WORKERS`, 1 to
-/// 64), else two thirds of the logical processors, 2 to 16. They run below the
-/// title's own threads, and a cold cache queues hundreds at once.
-fn worker_count(asked: Option<usize>, processors: usize) -> usize {
+/// 64), else two thirds of the logical processors, 2 to 16, and at most
+/// [`LITTLE_RAM_WORKERS`] where little RAM limits the budgets (`limited`).
+/// They run below the title's own threads, and a cold cache queues hundreds
+/// at once.
+fn worker_count(asked: Option<usize>, processors: usize, limited: bool) -> usize {
     match asked {
         Some(n) => n.clamp(1, 64),
+        None if limited => (processors * 2 / 3).clamp(2, LITTLE_RAM_WORKERS),
         None => (processors * 2 / 3).clamp(2, 16),
     }
 }
+
+/// The most workers ([`worker_count`]) where little RAM limits the budgets
+/// (`residency::limited_host_ram`), besides the [`SCREEN_WORKERS`]: each make
+/// holds the driver's compiler memory, and on a 16 GB PC ten at once during a
+/// loading burst came before every lost device (`odd/reports/
+/// gpu-device-reset-16gb.md`). A fixed number, not a share of the cores: the
+/// limit is the RAM.
+const LITTLE_RAM_WORKERS: usize = 4;
 
 /// Starts the workers ([`worker_count`]) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
         let mut running = false;
+        let limited = crate::residency::limited_host_ram();
         let workers = worker_count(
-            std::env::var("VICTORY_PIPELINE_WORKERS")
-                .ok()
-                .and_then(|v| v.trim().parse().ok()),
+            asked_workers(),
             std::thread::available_parallelism().map_or(2, |n| n.get()),
+            limited,
         );
-        tracing::info!(workers, "pipeline workers");
+        tracing::info!(workers, limited, "pipeline workers");
         let screens = if screens_first() { SCREEN_WORKERS } else { 0 };
         for i in 0..workers + screens {
             let screens_only = i >= workers;
@@ -486,11 +517,36 @@ mod tests {
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {
-        assert_eq!(worker_count(None, 1), 2);
-        assert_eq!(worker_count(None, 24), 16);
-        assert_eq!(worker_count(None, 64), 16);
-        assert_eq!(worker_count(Some(0), 24), 1);
-        assert_eq!(worker_count(Some(20), 24), 20);
+        assert_eq!(worker_count(None, 1, false), 2);
+        assert_eq!(worker_count(None, 16, false), 10);
+        assert_eq!(worker_count(None, 24, false), 16);
+        assert_eq!(worker_count(None, 64, false), 16);
+        assert_eq!(worker_count(Some(0), 24, false), 1);
+        assert_eq!(worker_count(Some(20), 24, false), 20);
+    }
+
+    /// Where little RAM limits the budgets: at most 4 (6 with the 2 that
+    /// make passes over the screen), unless the switch asks for a number.
+    #[test]
+    fn little_ram_makes_pipelines_on_at_most_4_workers() {
+        assert_eq!(worker_count(None, 16, true), 4);
+        assert_eq!(worker_count(None, 64, true), 4);
+        assert_eq!(worker_count(None, 3, true), 2);
+        assert_eq!(worker_count(Some(10), 16, true), 10);
+        assert_eq!(worker_count(Some(0), 16, true), 1);
+    }
+
+    /// A quarter of the workers may make slow pipelines: of 4 where little
+    /// RAM limits the budgets, 1; with `VICTORY_PIPELINE_WORKERS` set, the
+    /// larger PC's quarter, as before (the switch never set it).
+    #[test]
+    fn the_slow_limit_follows_the_budgets_unless_the_workers_are_asked() {
+        assert_eq!(slow_limit_for(None, 16, false), 2);
+        assert_eq!(slow_limit_for(None, 24, false), 4);
+        assert_eq!(slow_limit_for(Some(3), 16, false), 2);
+        assert_eq!(slow_limit_for(None, 16, true), 1);
+        assert_eq!(slow_limit_for(Some(10), 16, true), 2);
+        assert_eq!(slow_limit_for(Some(10), 24, true), 4);
     }
 
     /// A first use queues the pipeline and, within the budget, gets the
