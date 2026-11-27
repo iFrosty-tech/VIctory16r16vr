@@ -1130,6 +1130,12 @@ static ZEROS: Zeros = Zeros(Mutex::new(None));
 /// share the first buffer.
 const ZEROS_LEAST: u64 = 1 << 20;
 
+/// The most the shared zeros hold. A fill that needs more makes a buffer of
+/// its own, let go with its list ([`zeros_from`]), so that one large texture
+/// does not keep its largest level in zeros for the run (64 MiB for a level
+/// of 4096x4096 RGBA8 texels).
+const ZEROS_MOST: u64 = 16 << 20;
+
 /// One upload buffer of zeros for the host's texture fills, and its bytes:
 /// filled once when it is made, then only read by copies. A fill that needs
 /// more than it holds makes a bigger one in its place. Each fill made one of
@@ -1151,10 +1157,10 @@ enum ZeroFrom {
 
 /// Where a fill of `need` bytes reads its zeros, the shared zeros holding
 /// `held` bytes (0: none yet): where `limited` (little RAM limits the
-/// budgets), from the shared zeros, made bigger when they hold less;
-/// elsewhere from a buffer of its own.
+/// budgets), from the shared zeros, made bigger when they hold less, up to
+/// [`ZEROS_MOST`]; elsewhere, and past that, from a buffer of its own.
 fn zeros_from(need: u64, held: u64, limited: bool) -> ZeroFrom {
-    if !limited {
+    if !limited || need > ZEROS_MOST {
         ZeroFrom::Own
     } else if need <= held {
         ZeroFrom::Shared
@@ -2576,28 +2582,50 @@ mod zero_tests {
         shared.0.lock().unwrap().as_ref().map(|(_, bytes)| *bytes)
     }
 
-    /// An RGBA8 texture of `layers` slices and `levels` levels, in the copy
-    /// destination state.
-    fn texture(
-        host: &crate::host::Host,
-        width: u64,
-        height: u32,
-        layers: u16,
+    /// The shared zeros' buffer.
+    fn current(shared: &Zeros) -> ID3D12Resource {
+        shared.0.lock().unwrap().as_ref().unwrap().0.clone()
+    }
+
+    /// The program's references to `buffer`, the caller's among them (a
+    /// D3D12 list holds none of its own).
+    fn references(buffer: &ID3D12Resource) -> u32 {
+        let unknown: windows::core::IUnknown = buffer.cast().unwrap();
+        // SAFETY: an AddRef, then a Release, of a live object.
+        let count = unsafe {
+            let table = unknown.vtable();
+            (table.AddRef)(unknown.as_raw());
+            (table.Release)(unknown.as_raw())
+        };
+        // Less the one `unknown` holds.
+        count - 1
+    }
+
+    /// The description of a texture: its dimension, its format, its width,
+    /// height and depth (or slices), and its levels.
+    fn desc(
+        dimension: D3D12_RESOURCE_DIMENSION,
+        format: DXGI_FORMAT,
+        (width, height, depth): (u64, u32, u16),
         levels: u16,
-    ) -> ID3D12Resource {
-        let desc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+    ) -> D3D12_RESOURCE_DESC {
+        D3D12_RESOURCE_DESC {
+            Dimension: dimension,
             Width: width,
             Height: height,
-            DepthOrArraySize: layers,
+            DepthOrArraySize: depth,
             MipLevels: levels,
-            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            Format: format,
             SampleDesc: DXGI_SAMPLE_DESC {
                 Count: 1,
                 Quality: 0,
             },
             ..Default::default()
-        };
+        }
+    }
+
+    /// A texture as `desc` describes it, in the copy destination state.
+    fn made(host: &crate::host::Host, desc: &D3D12_RESOURCE_DESC) -> ID3D12Resource {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_DEFAULT,
             ..Default::default()
@@ -2609,7 +2637,7 @@ mod zero_tests {
                 .CreateCommittedResource(
                     &heap,
                     D3D12_HEAP_FLAG_NONE,
-                    &desc,
+                    desc,
                     D3D12_RESOURCE_STATE_COPY_DEST,
                     None,
                     &mut texture,
@@ -2617,6 +2645,20 @@ mod zero_tests {
                 .unwrap();
         }
         texture.unwrap()
+    }
+
+    /// An RGBA8 texture of `layers` slices and `levels` levels, in the copy
+    /// destination state.
+    fn texture(
+        host: &crate::host::Host,
+        width: u64,
+        height: u32,
+        layers: u16,
+        levels: u16,
+    ) -> ID3D12Resource {
+        let format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        let two = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        made(host, &desc(two, format, (width, height, layers), levels))
     }
 
     /// The texture's subresources laid out from offset 0: their footprints,
@@ -2632,7 +2674,13 @@ mod zero_tests {
     ) {
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
-        let count = u32::from(d.MipLevels) * u32::from(d.DepthOrArraySize);
+        // (The depth of a 3D texture is not slices.)
+        let layers = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+            1
+        } else {
+            u32::from(d.DepthOrArraySize)
+        };
+        let count = u32::from(d.MipLevels) * layers;
         let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
         let (mut rows, mut row_bytes, mut total) =
             (vec![0u32; count as usize], vec![0u64; count as usize], 0);
@@ -2847,6 +2895,144 @@ mod zero_tests {
             }
             // A level of 1024x512 RGBA8 texels: 2 MiB.
             assert_eq!(held(&shared), limited.then_some(2 << 20));
+        }
+    }
+
+    /// Where little RAM limits the budgets, a fill whose largest part needs
+    /// more than 16 MiB makes a buffer of its own, as elsewhere, and leaves
+    /// the shared zeros as they are; one of 16 MiB is still shared.
+    #[test]
+    fn little_ram_gives_a_fill_over_16_mib_a_zero_buffer_of_its_own() {
+        assert_eq!(zeros_from(ZEROS_MOST + 1, 0, true), ZeroFrom::Own);
+        assert_eq!(zeros_from(ZEROS_MOST + 1, ZEROS_MOST, true), ZeroFrom::Own);
+        assert_eq!(zeros_from(ZEROS_MOST, 0, true), ZeroFrom::Grown(ZEROS_MOST));
+        assert_eq!(zeros_from(ZEROS_MOST, ZEROS_MOST, true), ZeroFrom::Shared);
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let shared = Zeros::default();
+        let list = host.new_list().unwrap();
+        let small = shared.buffer(&list, host, 4096, true).unwrap();
+        let large = shared.buffer(&list, host, ZEROS_MOST + 1, true).unwrap();
+        assert_ne!(raw(&large), raw(&small), "a buffer of its own");
+        assert_eq!(
+            held(&shared),
+            Some(ZEROS_LEAST),
+            "the shared zeros as they were"
+        );
+        list.close();
+        // A texture whose level needs just over 16 MiB (2,056 rows of 8 KiB)
+        // reads back as zeros through its own buffer.
+        let texture = texture(host, 2048, 2056, 1, 1);
+        fill(host, &texture, 0xab);
+        let list = host.new_list().unwrap();
+        zeros_with(&list, host, &texture, &shared, true);
+        list.close();
+        host.execute(&[&list]);
+        assert!(read_back(host, &texture).iter().all(|&b| b == 0), "zeros");
+        assert_eq!(
+            held(&shared),
+            Some(ZEROS_LEAST),
+            "the shared zeros as they were"
+        );
+    }
+
+    /// A list that recorded a fill from the shared zeros before a bigger
+    /// fill replaced them, and runs after it, still reads zeros: it holds the
+    /// old buffer until its reset, whatever upload memory is made and written
+    /// meanwhile.
+    #[test]
+    fn a_list_holds_the_zeros_it_read_until_its_reset() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let shared = Zeros::default();
+        let (small, big) = (texture(host, 64, 64, 1, 1), texture(host, 1024, 512, 1, 1));
+        fill(host, &small, 0xab);
+        fill(host, &big, 0xcd);
+        let a = host.new_list().unwrap();
+        zeros_with(&a, host, &small, &shared, true);
+        let old = current(&shared);
+        let before = references(&old);
+        let b = host.new_list().unwrap();
+        zeros_with(&b, host, &big, &shared, true);
+        assert_ne!(
+            raw(&current(&shared)),
+            raw(&old),
+            "the bigger fill made new zeros"
+        );
+        let grown = references(&old);
+        b.close();
+        host.execute(&[&b]);
+        for _ in 0..4 {
+            let (_other, data) = host.upload_buffer(1 << 20).unwrap();
+            // SAFETY: a mapped buffer of 1 MiB, just made.
+            unsafe { std::ptr::write_bytes(data, 0xff, 1 << 20) };
+        }
+        a.close();
+        host.execute(&[&a]);
+        assert!(
+            read_back(host, &small).iter().all(|&b| b == 0),
+            "zeros from the old buffer"
+        );
+        assert!(
+            read_back(host, &big).iter().all(|&b| b == 0),
+            "zeros from the new one"
+        );
+        assert_eq!(
+            grown,
+            before - 1,
+            "the shared zeros let go of the old buffer"
+        );
+        a.reset();
+        b.reset();
+        let reset = references(&old);
+        assert_eq!(
+            reset,
+            grown - 1,
+            "list a held the old buffer until its reset"
+        );
+    }
+
+    /// Every kind of texture, seeded with other bytes, reads back as zeros in
+    /// every subresource once filled, where little RAM limits the budgets and
+    /// elsewhere: 3D with levels, block-compressed with slices and levels (and
+    /// in 3D), 1D with slices, and depth.
+    #[test]
+    fn every_kind_of_texture_filled_with_zeros_reads_back_as_zeros() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let one = D3D12_RESOURCE_DIMENSION_TEXTURE1D;
+        let two = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        let three = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        let kinds = [
+            desc(three, DXGI_FORMAT_R8G8B8A8_UNORM, (64, 32, 16), 5),
+            desc(three, DXGI_FORMAT_BC3_UNORM, (64, 64, 8), 4),
+            desc(two, DXGI_FORMAT_BC1_UNORM, (256, 128, 3), 9),
+            desc(two, DXGI_FORMAT_BC3_UNORM, (128, 64, 2), 8),
+            desc(two, DXGI_FORMAT_BC7_UNORM, (128, 128, 2), 8),
+            desc(one, DXGI_FORMAT_R8G8B8A8_UNORM, (4096, 1, 2), 13),
+            D3D12_RESOURCE_DESC {
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                ..desc(two, DXGI_FORMAT_D32_FLOAT, (128, 64, 2), 3)
+            },
+        ];
+        for limited in [true, false] {
+            let shared = Zeros::default();
+            for kind in &kinds {
+                let what = format!("{:?} {:?}, limited: {limited}", kind.Dimension, kind.Format);
+                let texture = made(host, kind);
+                fill(host, &texture, 0xab);
+                let seeded = read_back(host, &texture);
+                assert!(seeded.iter().all(|&b| b == 0xab), "seeded, {what}");
+                let list = host.new_list().unwrap();
+                zeros_with(&list, host, &texture, &shared, limited);
+                list.close();
+                host.execute(&[&list]);
+                let texels = read_back(host, &texture);
+                assert!(texels.iter().all(|&b| b == 0), "zeros, {what}");
+            }
         }
     }
 }

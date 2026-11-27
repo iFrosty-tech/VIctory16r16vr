@@ -149,10 +149,13 @@ Texture fills with zeros (what the title's first copy into its texture does
 not write, and the new levels of a texture given memory level by level) copy
 from one shared upload buffer of zeros, filled once and made bigger when a
 level needs more: at least 1 MiB, and as large as the largest level filled so
-far (`crates/victory-gpu/src/texture.rs`, `Zeros`). Before, each fill made a
-buffer of zeros as large as the whole texture, alive until its list was reset
-after the bury lag. A bigger buffer replaces the shared one; the old one goes
-when the lists that read it are reset.
+far, up to 16 MiB (`crates/victory-gpu/src/texture.rs`, `Zeros`,
+`ZEROS_MOST`). A fill whose largest level needs more than 16 MiB (a level of
+2048x2048 RGBA8 texels is 16 MiB) makes a buffer of zeros of its own, as large
+as that level, let go when its list is reset. Before, each fill made a buffer
+of zeros as large as the whole texture, alive until its list was reset after
+the bury lag. A bigger buffer replaces the shared one; the old one goes when
+the lists that read it are reset.
 The buffer each submitting thread reads a texture's memory into, before it is
 detiled, goes back to 64 MiB after a texture that needed more
 (`crates/victory-gpu/src/texture.rs`, `with_read`). Before, each such thread
