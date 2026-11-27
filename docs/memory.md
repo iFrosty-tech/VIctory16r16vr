@@ -130,6 +130,13 @@ submission ran. Up to 16 chunks no list holds are kept, each for at most 2 s
 list is reset. The `memory, what holds it:` line counts the chunks and those
 no list holds. A larger copy keeps a buffer of its own. The chunks count as
 made buffers on the `memory:` line, 4 MiB each.
+What shaders wrote to copies in the card's memory is fetched into a buffer
+in RAM: the relay's (`VICTORY_RELAY`), or the one used after a waited
+submission. Each grows in steps of 16 MiB to the largest fetch so far. The
+sweep lets each go once it has been unused for 2 s, and the next fetch makes
+it again (`crates/victory-gpu/src/host.rs`, `fetch_buffer_stale`). A fetch
+runs under a lock that the sweep only tries, so a buffer is never let go
+during a fetch.
 The bury lag stays 64 and the spare scratch 1 GiB: both guard against device
 losses. Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number
