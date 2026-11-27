@@ -3557,6 +3557,13 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Whether it is a window of title memory outside buffers, not a title
+    /// buffer's copy or one of a view's own bytes. A window goes only by
+    /// [`let_go_idle`], through `crate::host::retire`.
+    pub(crate) fn is_window(&self) -> bool {
+        self.window
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -5117,6 +5124,17 @@ impl Shadow {
                 size: len.next_multiple_of(PIECE as u64),
             });
         }
+        let shadow = Arc::new(shadow);
+        std::mem::forget(shadow.clone());
+        shadow
+    }
+
+    /// [`Shadow::unbacked`] as a window of title memory outside buffers.
+    pub(crate) fn unbacked_window(start: u64, data: *mut u8, len: u64) -> Arc<Shadow> {
+        // SAFETY: an interface pointer nothing calls.
+        let none = || unsafe { std::mem::transmute::<usize, ID3D12Resource>(8) };
+        let mut shadow = Shadow::new(none(), data, 0, start, len);
+        shadow.window = true;
         let shadow = Arc::new(shadow);
         std::mem::forget(shadow.clone());
         shadow

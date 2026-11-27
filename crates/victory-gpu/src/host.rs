@@ -2643,6 +2643,91 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
     }
+
+    /// The list has run and landed: its refreshes of windows of title
+    /// memory outside buffers go now, not at its reset after the bury lag
+    /// ([`bury_lag`], 64 flights), so the sweep may let those windows go
+    /// ([`crate::shadow::let_go_idle`]). Nothing runs or reads a landed
+    /// list's refreshes again: it is never submitted again, and its reset
+    /// drops what is left. The windows go through [`retire`], which waits
+    /// the bury lag behind every submission begun by then.
+    ///
+    /// What shaders write, title copies done on the card, and the refreshes
+    /// of other copies stay until the reset, as before: a copy of a view's
+    /// own bytes is dropped by its table at once when nothing holds it
+    /// (`crate::shadow::exact`), so a list's clone is what keeps it the
+    /// bury lag past its run.
+    fn landed(&mut self) {
+        self.copies
+            .retain(|step| !matches!(step, Step::Refresh(shadow, ..) if shadow.is_window()));
+        self.refreshed.clear();
+    }
+}
+
+#[cfg(test)]
+mod landed_tests {
+    use super::{Deferred, Step};
+    use crate::shadow::Shadow;
+    use std::sync::Arc;
+
+    /// A list's steps: a window refreshed and written by shaders, and a
+    /// title buffer's copy refreshed.
+    fn steps(window: &Arc<Shadow>, copy: &Arc<Shadow>) -> Deferred {
+        let mut deferred = Deferred::default();
+        deferred.copies = vec![
+            Step::Refresh(window.clone(), 0x1000, 64),
+            Step::GpuWrite(window.clone(), 0x1000, 64),
+            Step::Refresh(copy.clone(), 0x9000, 64),
+        ];
+        let key = (Arc::as_ptr(window) as usize, 0x1000, 64);
+        deferred.refreshed.insert(key);
+        deferred
+    }
+
+    fn copies(memory: &mut [u8]) -> (Arc<Shadow>, Arc<Shadow>) {
+        let data = memory.as_mut_ptr();
+        (
+            Shadow::unbacked_window(0x1000, data, 0x1000),
+            Shadow::unbacked(0x9000, data, 0x1000, false),
+        )
+    }
+
+    /// A list that has landed lets its refreshes of windows go at once, not
+    /// when it is reset after the bury lag, so the sweep may let the
+    /// windows go; what shaders write and the refreshes of other copies
+    /// stay until the reset, as before.
+    #[test]
+    fn a_landed_list_lets_its_refreshes_of_windows_go() {
+        let mut memory = vec![0u8; 0x1000];
+        let (window, copy) = copies(&mut memory);
+        let held = Arc::strong_count(&window);
+        let mut list = steps(&window, &copy);
+        list.landed();
+        assert_eq!(
+            Arc::strong_count(&window),
+            held + 1,
+            "only the shader write's clone stays"
+        );
+        assert!(
+            matches!(&list.copies[..], [Step::GpuWrite(w, ..), Step::Refresh(c, ..)] if Arc::ptr_eq(w, &window) && Arc::ptr_eq(c, &copy))
+        );
+        assert!(list.refreshed.is_empty());
+    }
+
+    /// A list that has not landed keeps its refreshes, beside one that did.
+    #[test]
+    fn a_list_not_landed_keeps_its_refreshes() {
+        let mut memory = vec![0u8; 0x1000];
+        let (window, copy) = copies(&mut memory);
+        let mut landed = steps(&window, &copy);
+        let flying = steps(&window, &copy);
+        landed.landed();
+        assert_eq!(flying.copies.len(), 3);
+        assert!(
+            matches!(&flying.copies[0], Step::Refresh(w, 0x1000, 64) if Arc::ptr_eq(w, &window))
+        );
+        assert_eq!(flying.refreshed.len(), 1);
+    }
 }
 
 impl Drop for Deferred {
@@ -3668,6 +3753,14 @@ fn lists_are(lists: &[crate::list::Detached], now: Where) {
         for list in lists {
             list.host().is(now);
         }
+    }
+}
+
+/// The host lists in `lists` have run and landed, and wait out the bury
+/// lag ([`land`]): their refreshes of windows go now (`Deferred::landed`).
+fn lists_landed(lists: &[crate::list::Detached]) {
+    for list in lists {
+        list.host().deferred().landed();
     }
 }
 
@@ -5402,6 +5495,7 @@ impl Host {
                         own.landed();
                     }
                     lists_are(&flight.lists, Where::Buried);
+                    lists_landed(&flight.lists);
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
                 }
@@ -5871,6 +5965,7 @@ impl Host {
                             self.card_done(card);
                         }
                         lists_are(&flight.lists, Where::Buried);
+                        lists_landed(&flight.lists);
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
