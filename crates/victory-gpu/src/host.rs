@@ -897,8 +897,9 @@ pub(crate) static LISTS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync:
 /// [`WHERE`]): elsewhere (being recorded, queued, made and not used yet, or
 /// one of the host's own lists); idle in the pool ([`crate::list::recycle`]);
 /// parked on a title or THIN back list, which sent the list it recorded
-/// and holds this one, closed, until the title resets it; in flight; or
-/// buried (run, waiting out [`bury_lag`] before [`land`] resets it).
+/// and holds this one, closed, until the title resets it (where little RAM
+/// limits the budgets it holds none, `crate::list::taking_for`); in flight;
+/// or buried (run, waiting out [`bury_lag`] before [`land`] resets it).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Where {
     Elsewhere = 0,

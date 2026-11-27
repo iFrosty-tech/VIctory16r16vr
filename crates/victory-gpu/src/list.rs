@@ -350,7 +350,8 @@ pub(crate) static SWEPT: [std::sync::atomic::AtomicU64; 3] =
 /// At the sweep (`now`, [`crate::host::now_ms`]): destroys the host lists
 /// idle in the pool for more than [`IDLE_FOR_MS`] where little RAM limits
 /// the budgets ([`stale_idle`]), and says how many. Each came through
-/// [`recycle`], so its last submission has run, and it was reset there.
+/// [`recycle`]: its last submission has run, or it was never sent
+/// ([`let_go_unsent`]), and it was reset there.
 #[cfg(windows)]
 pub(crate) fn let_go_idle(now: u64) -> usize {
     use std::sync::atomic::Ordering::Relaxed;
@@ -449,6 +450,118 @@ pub(crate) fn cut_list(this: This) -> bool {
     !list.earlier.is_empty() || !list.gate.is_empty()
 }
 
+/// What a submission does with the host list of a title or THIN back list
+/// it sends ([`detach`], [`detach_parts`]).
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Taking {
+    /// As before: a new host list, closed, is parked on the list for its
+    /// next reset, and the one it held is taken (none: the list is passed
+    /// over this time).
+    Park,
+    /// The host list is taken and none is left: the list holds none until
+    /// the title resets it ([`takes_at_reset`]).
+    LetGo,
+    /// The list let its host list go when it was sent before and is sent
+    /// again without a reset: a new host list, closed and empty, is taken
+    /// in its place, as the one parked on it was before.
+    Again,
+}
+
+/// [`Taking`] for a sent list that holds a host list or not (`holds`).
+/// Where little RAM limits the budgets (`limited`) it lets its host list go:
+/// a parked list keeps the allocators of the largest recording it ever made
+/// until the title resets the list, and some lists wait long for that (run
+/// 6: 305 parked). Elsewhere it parks a new one, as before.
+#[cfg(windows)]
+fn taking_for(holds: bool, limited: bool) -> Taking {
+    match (limited, holds) {
+        (false, _) => Taking::Park,
+        (true, true) => Taking::LetGo,
+        (true, false) => Taking::Again,
+    }
+}
+
+/// Whether a list that holds a host list or not (`holds`) takes one at the
+/// title's reset, or when a queue runs it in place ([`run_in_place`]):
+/// where little RAM limits the budgets (`limited`), a list sent before holds
+/// none ([`Taking::LetGo`]); elsewhere never, as before.
+#[cfg(windows)]
+fn takes_at_reset(holds: bool, limited: bool) -> bool {
+    limited && !holds
+}
+
+/// The host list of title list `this` for a queue that runs it in place,
+/// without taking it ([`detach`]). Where little RAM limits the budgets, a
+/// list sent before holds none until its reset ([`Taking::LetGo`]); sent
+/// again without a reset, it runs an empty host list, as before: a new one,
+/// closed, parked on it until the reset.
+#[cfg(windows)]
+pub(crate) fn run_in_place<'a>(this: This) -> Option<&'a crate::host::HostList> {
+    if this.is_null() {
+        return None;
+    }
+    let list = this.cast_mut().cast::<List>();
+    // SAFETY: one of our lists, closed and submitted: nothing records into
+    // it until the title resets it. Only its host list is read, by shared
+    // borrow: a submission may name the list twice, and the host list
+    // borrowed for its first naming is still in use.
+    let holds = unsafe { (*list).host.is_some() };
+    if takes_at_reset(holds, crate::residency::limited_host_ram()) {
+        // SAFETY: as above; it holds no host list, so nothing borrows one
+        // from it.
+        unsafe { (*list).host = parked_list() };
+    }
+    // SAFETY: as above.
+    unsafe { (*list).host.as_ref() }
+}
+
+/// A host list for a title list's next reset, which wants it closed: new,
+/// closed and parked ([`fresh_list`]).
+#[cfg(windows)]
+fn parked_list() -> Option<crate::host::HostList> {
+    let fresh = fresh_list()?;
+    fresh.close();
+    fresh.is(crate::host::Where::Parked);
+    Some(fresh)
+}
+
+/// The host list a submission takes from `list`, and what it leaves there
+/// ([`taking_for`]); none if there is none to take.
+#[cfg(windows)]
+fn take_host(list: &mut List, limited: bool) -> Option<crate::host::HostList> {
+    match taking_for(list.host.is_some(), limited) {
+        Taking::Park => {
+            let fresh = parked_list()?;
+            list.host.replace(fresh)
+        }
+        Taking::LetGo => list.host.take(),
+        Taking::Again => parked_list(),
+    }
+}
+
+/// A THIN back list goes back among the spares ([`thin`]). Where little RAM
+/// limits the budgets it holds no host list there, as a title list between
+/// its submission and its reset ([`Taking::LetGo`]): one it still holds was
+/// never sent (a submission takes it), so nothing of it runs, and it goes to
+/// the pool ([`recycle`]). The list's next reset takes one.
+#[cfg(windows)]
+fn let_go_unsent(this: This) {
+    if this.is_null() || !crate::residency::limited_host_ram() {
+        return;
+    }
+    // SAFETY: a list of ours that nobody records into or sends now.
+    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+    if let Some(host) = list.host.take() {
+        let unsent = Detached {
+            host,
+            _uploads: Vec::new(),
+            _state: Default::default(),
+        };
+        recycle(vec![unsent], &[0]);
+    }
+}
+
 /// What a queue is given for submitted lists that were cut at their waits:
 /// the waits it stands at, the host lists it runs once they are met, and
 /// the order those run in.
@@ -456,17 +569,18 @@ pub(crate) fn cut_list(this: This) -> bool {
 pub(crate) type Parts = Vec<(Vec<ValueWait>, Vec<Detached>, Vec<usize>)>;
 
 /// Takes the host sides of the submitted `lists`, part by part ([`cut`]),
-/// and leaves each list a new, closed host list for its next reset, as
-/// [`detach`] does. What comes back is in the order the queue runs it: a
-/// new entry starts at every part that has waits; host lists without
-/// waits join the entry before them. The list's upload memory and draw
-/// state (its dynamic descriptor slots) go with its last part, which runs
-/// last.
+/// and leaves each list a new, closed host list for its next reset (or
+/// none), as [`detach`] does. What comes back is in the order the queue
+/// runs it: a new entry starts at every part that has waits; host lists
+/// without waits join the entry before them. The list's upload memory and
+/// draw state (its dynamic descriptor slots) go with its last part, which
+/// runs last.
 /// shortcut: a list the submission names a second time runs again only if
 /// it has one part and that part is in the entry being filled; otherwise
 /// the second naming is dropped (logged once).
 #[cfg(windows)]
 pub(crate) fn detach_parts(lists: &[This]) -> Parts {
+    let limited = crate::residency::limited_host_ram();
     let mut parts: Parts = vec![(Vec::new(), Vec::new(), Vec::new())];
     // The lists taken: where its one host list is (entry, place), or none
     // for a list of several parts.
@@ -487,17 +601,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
-        fresh.is(crate::host::Where::Parked);
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        // (A new host list is parked closed, or none, [`take_host`].)
+        let Some(host) = take_host(list, limited) else {
             continue;
         };
         let earlier = std::mem::take(&mut list.earlier);
@@ -547,9 +655,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
 
 /// Takes the host sides of submitted lists (each once, however often the
 /// submission names it) and leaves each list a new, closed host list for
-/// its next reset: what was taken, and which of them run in what order.
+/// its next reset, or none where little RAM limits the budgets
+/// ([`taking_for`]): what was taken, and which of them run in what order.
 #[cfg(windows)]
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    let limited = crate::residency::limited_host_ram();
     let mut taken: Vec<(This, Detached)> = Vec::new();
     let mut order = Vec::new();
     for &this in lists {
@@ -560,18 +670,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which wants it closed.
-        fresh.close();
-        fresh.is(crate::host::Where::Parked);
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            // (A new host list is parked closed, or none, [`take_host`].)
+            let Some(host) = take_host(&mut *list, limited) else {
                 continue;
             };
             let uploads =
@@ -770,6 +874,24 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        // Where little RAM limits the budgets a list sent before holds no
+        // host list ([`Taking::LetGo`]): it takes one now, parked as one
+        // used to be from its submission to here, and reset below. (THIN
+        // lists the title has write their reset down: this is a title list
+        // or a THIN back list.)
+        if takes_at_reset(list.host.is_some(), crate::residency::limited_host_ram()) {
+            list.host = parked_list();
+            if list.host.is_none() && crate::host::host().is_some() {
+                // shortcut: the list records nothing until its next reset
+                // (its commands are left out, its waits stand nowhere, its
+                // bottom-of-pipe writes are done at once). Making a host list
+                // fails when the PC is out of memory.
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!("no host list for a list at its reset: what it records until its next reset is left out")
+                });
+            }
+        }
     }
     #[cfg(windows)]
     with_state(this, |host, state| {
@@ -2465,6 +2587,22 @@ static THIN_FUNCTIONS: Table<160> = Table(thin::table(false));
 #[cfg(windows)]
 static NEWER_THIN_FUNCTIONS: Table<160> = Table(thin::table(true));
 
+/// A title list and its allocator, for tests elsewhere in the crate.
+#[cfg(all(test, windows))]
+pub(crate) fn test_list() -> (This, This) {
+    let null = std::ptr::null();
+    let (mut allocator, mut list) = (null, null);
+    assert_eq!(
+        create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator),
+        S_OK
+    );
+    assert_eq!(
+        create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list),
+        S_OK
+    );
+    (allocator, list)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2631,5 +2769,36 @@ mod tests {
             .filter(|i| at.saturating_sub(i.2) > IDLE_FOR_MS)
             .count();
         assert_eq!(old, 0, "host lists idle for more than 2 s left in the pool");
+    }
+
+    /// Where little RAM limits the budgets, a submission takes a list's
+    /// host list and leaves it none, and the title's reset takes one.
+    #[cfg(windows)]
+    #[test]
+    fn little_ram_lets_a_sent_list_hold_no_host_list_until_its_reset() {
+        assert_eq!(taking_for(true, true), Taking::LetGo);
+        assert!(takes_at_reset(false, true));
+        assert!(!takes_at_reset(true, true));
+    }
+
+    /// Where little RAM limits the budgets, a list sent again without a
+    /// reset after it let its host list go runs a new, empty one in its
+    /// place, as the empty one parked on it ran before.
+    #[cfg(windows)]
+    #[test]
+    fn little_ram_runs_an_empty_host_list_for_a_list_sent_again_without_a_reset() {
+        assert_eq!(taking_for(false, true), Taking::Again);
+    }
+
+    /// Elsewhere a submission parks a new host list on the list it sends,
+    /// also when the list is sent again without a reset (the parked one is
+    /// taken then), and a reset takes none, as before.
+    #[cfg(windows)]
+    #[test]
+    fn enough_ram_parks_a_host_list_on_a_sent_list() {
+        assert_eq!(taking_for(true, false), Taking::Park);
+        assert_eq!(taking_for(false, false), Taking::Park);
+        assert!(!takes_at_reset(false, false));
+        assert!(!takes_at_reset(true, false));
     }
 }

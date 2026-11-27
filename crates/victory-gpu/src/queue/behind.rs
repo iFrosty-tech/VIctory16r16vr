@@ -773,6 +773,8 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     let first = lists.iter().position(|&l| crate::list::cut_list(l)).unwrap_or(lists.len());
     #[cfg(feature = "diagnostics")]
     crate::capture::op(queue, || {
+        // (Before the lists are taken: one holding no host list here was
+        // sent before and not reset since, so it names no recording.)
         let named: Vec<String> = lists
             .iter()
             .map(|&l| match crate::list::host_list(l) {

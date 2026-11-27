@@ -164,7 +164,8 @@ static WORDS: Mutex<Vec<Vec<u64>>> = Mutex::new(Vec::new());
 /// Recordings with words to translate.
 static READY: Mutex<VecDeque<Arc<Recording>>> = Mutex::new(VecDeque::new());
 static WORK: Condvar = Condvar::new();
-/// Lists of ours nobody uses, closed.
+/// Lists of ours nobody uses, closed; where little RAM limits the budgets,
+/// with no host list (their next reset takes one, `super::let_go_unsent`).
 static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
 /// Since the last line of the log: streams handed over; calls translated and
 /// the microseconds that took (all threads), recordings translated, and
@@ -272,6 +273,8 @@ impl Drop for Recording {
                 STATS[3].fetch_add(1, Relaxed);
                 super::close(inner.back as This);
             }
+            // (Where little RAM limits the budgets, with no host list.)
+            super::let_go_unsent(inner.back as This);
             held(&BACKS).push(inner.back);
         }
     }
@@ -897,6 +900,30 @@ mod tests {
         // SAFETY: as above.
         assert_eq!(unsafe { *at::<[u32; 3]>(&w[1..], 2, 3) }, [7, 8, 9]);
         assert!(at::<u32>(&w[1..], 2, 0).is_null());
+    }
+
+    /// Where little RAM limits the budgets, a THIN back list whose recording
+    /// was never sent holds no host list once the recording goes (its host
+    /// list went to the pool); elsewhere it keeps it, as before. Only this
+    /// back list is looked at.
+    #[test]
+    fn a_back_list_of_a_recording_never_sent_holds_no_host_list_where_little_ram_limits() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let recording = Recording::new(0);
+        // What a title list's reset and close write down.
+        held(&recording.inner)
+            .chunks
+            .push_back(vec![RESET | 1 << 16, 0, CLOSE]);
+        recording.run();
+        let back = recording.back();
+        assert!(recording.done() && crate::list::host_list(back).is_some());
+        drop(recording);
+        assert_eq!(
+            crate::list::host_list(back).is_some(),
+            !crate::residency::limited_host_ram()
+        );
     }
 
     /// A view's record is the one at the call, also if its slot is written

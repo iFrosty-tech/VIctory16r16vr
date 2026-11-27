@@ -80,8 +80,23 @@ memory of its largest recording through its resets
 (`crates/victory-gpu/src/list.rs`, `stale_idle`). The sweep runs at most once
 a second, before a submission, and only while nothing is in the air; with the
 relay, a submission waits for the card every second and a half to make such
-a moment. Each list has run and was reset when it entered the pool. The
-`memory, host lists:` line counts them (below).
+a moment. Each list was reset when it entered the pool, after it had run or,
+for a THIN back list's, without ever being sent. The `memory, host lists:`
+line counts them (below).
+A title list or THIN back list that is sent holds no host list until the
+title resets it, and the reset takes one from the pool
+(`crates/victory-gpu/src/list.rs`, `taking_for`); before, each held a new
+one, closed, from its submission to its reset (305 at the device loss of
+run 6). A list sent again without a reset still runs an empty host list, as
+before: a submission that takes the list's host list (`detach`) takes a new,
+empty one and leaves the list holding none, and one that runs the list in
+place (without `late`, `run_in_place`) parks the empty one on the list until
+its reset. A THIN back list whose recording was never sent gives its host
+list to the pool when the recording goes. If no host list can be made at a
+reset (the PC out of memory), the log says
+`no host list for a list at its reset` once, and what the list records until
+its next reset is left out. On the `memory, host lists:` line, *parked on
+title lists* then stays near 0.
 The bury lag stays 64 and the spare scratch 1 GiB: both guard against device
 losses. Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number
@@ -184,6 +199,8 @@ not say how big an allocator is. The `memory, host lists:` line shows:
     of a smaller PC, those idle for more than 2 s go at the sweep;
   - *parked on title lists*: a title or THIN back list sent the list it
     recorded and holds this one, closed and empty, until the title resets it;
+    with the budgets of a smaller PC a sent list holds none (but one run again
+    in place without a reset), and its reset takes one;
   - *in flight*: sent, waiting for the card;
   - *buried*: run, waiting out the bury lag before it is reset and reused;
   - *elsewhere*: being recorded, queued, made and not used yet, or one of the

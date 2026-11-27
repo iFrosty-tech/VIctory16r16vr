@@ -144,6 +144,8 @@ fn submit_cut(this: This, lists: &[This]) {
     };
     #[cfg(feature = "diagnostics")]
     crate::capture::op(this as usize, || {
+        // (Before the lists are taken: one holding no host list here was
+        // sent before and not reset since, so it names no recording.)
         let named: Vec<String> = lists
             .iter()
             .map(|&l| match crate::list::host_list(l) {
@@ -166,7 +168,7 @@ fn submit_cut(this: This, lists: &[This]) {
     } else if first > 0 {
         let now: Vec<_> = lists[..first]
             .iter()
-            .filter_map(|&l| crate::list::host_list(l))
+            .filter_map(|&l| crate::list::run_in_place(l))
             .collect();
         host.execute(&now);
         // They have run: their descriptor tables' slots are free again, as
@@ -225,6 +227,8 @@ fn submit_split(this: This, lists: &[This]) {
     };
     #[cfg(feature = "diagnostics")]
     crate::capture::op(this as usize, || {
+        // (Before the lists are taken: one holding no host list here was
+        // sent before and not reset since, so it names no recording.)
         let named: Vec<String> = lists
             .iter()
             .map(|&l| match crate::list::host_list(l) {
@@ -241,7 +245,7 @@ fn submit_split(this: This, lists: &[This]) {
     if cut > 0 {
         let now: Vec<_> = lists[..cut]
             .iter()
-            .filter_map(|&l| crate::list::host_list(l))
+            .filter_map(|&l| crate::list::run_in_place(l))
             .collect();
         host.execute(&now);
     }
@@ -563,6 +567,19 @@ extern "system" fn release(this: This) -> u32 {
     left
 }
 
+/// The lists of a submission as the frame's capture lines name them: by
+/// their host sides, or `title …` for one that holds none (diagnostics).
+#[cfg(all(windows, feature = "diagnostics"))]
+fn captured_names(lists: &[This]) -> Vec<String> {
+    lists
+        .iter()
+        .map(|&l| match crate::list::host_list(l) {
+            Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
+            None => format!("title {l:?}"),
+        })
+        .collect()
+}
+
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
@@ -604,6 +621,14 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
                 }
             }
         }
+        // Diagnostics: the lists as the frame's other lines name them (their
+        // host sides), when frames are captured: before `hold` takes them,
+        // since where little RAM limits the budgets a list it takes holds no
+        // host list after.
+        #[cfg(feature = "diagnostics")]
+        let named = crate::capture::folder()
+            .is_some()
+            .then(|| captured_names(lists));
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
             Held::Run(taken, order)
@@ -613,14 +638,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         #[cfg(feature = "diagnostics")]
         crate::capture::op(this as usize, || {
             let kind = (!this.is_null()).then(|| queue(this).kind);
-            // The lists as the frame's other lines name them (their host sides).
-            let named: Vec<String> = lists
-                .iter()
-                .map(|&l| match crate::list::host_list(l) {
-                    Some(h) => format!("{:#x}", std::ptr::from_ref(h) as usize),
-                    None => format!("title {l:?}"),
-                })
-                .collect();
+            let named = named.unwrap_or_else(|| captured_names(lists));
             format!("SUBMIT queue kind {kind:?} held {kept} lists {named:?}")
         });
         if kept {
@@ -628,7 +646,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         }
         let host_lists: Vec<_> = lists
             .iter()
-            .filter_map(|&l| crate::list::host_list(l))
+            .filter_map(|&l| crate::list::run_in_place(l))
             .collect();
         host.execute(&host_lists);
         crate::list::tables_done(lists);
@@ -1352,6 +1370,61 @@ mod tests {
         assert_eq!(queue(q).desc.kind, 2);
         let none = std::ptr::null();
         assert_eq!(create_x(null, none, &QUEUE_IIDS[0], &mut q), E_INVALIDARG);
+    }
+
+    /// A title list a queue holds behind a fence gives its host list to the
+    /// submission (`crate::list::detach_parts`): where little RAM limits the
+    /// budgets it then holds none, elsewhere a new one is parked on it, as
+    /// before. Sent again without a reset to a queue that holds nothing, it
+    /// runs in place with a host list either way, and the title's reset
+    /// leaves it one. Only this list is looked at, so other tests may use
+    /// the pool of host lists meanwhile.
+    #[cfg(windows)]
+    #[test]
+    fn a_list_a_queue_holds_lets_its_host_list_go_where_little_ram_limits_the_budgets() {
+        // (The line of submissions takes lists its own way.)
+        if crate::host::host().is_none() || line_on() {
+            return;
+        }
+        let null = std::ptr::null();
+        let desc = QueueDesc {
+            kind: 0,
+            priority: 0,
+            flags: 0,
+            nodes: 0,
+        };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut fence = null;
+        let fence_iid = &crate::fence::FENCE_IIDS[0];
+        assert_eq!(
+            crate::fence::create(null, 0, 0, fence_iid, &mut fence),
+            S_OK
+        );
+        let (allocator, list) = crate::list::test_list();
+        let holds = || crate::list::host_list(list).is_some();
+        assert!(holds());
+        let close = slot::<extern "system" fn(This) -> HRESULT>(list, 0x48);
+        let reset = slot::<extern "system" fn(This, This, This) -> HRESULT>(list, 0x50);
+        let execute = slot::<extern "system" fn(This, u32, *const This)>(q, 0x50);
+        // The queue's wait is right after its signal, in either layout.
+        let wait = slot::<extern "system" fn(This, This, u64) -> HRESULT>(q, signal_slot(q) + 8);
+        assert_eq!(close(list), S_OK);
+        // The queue waits for a value not there yet: it holds what it is
+        // given, and takes the list's host list.
+        assert_eq!(wait(q, fence, 1), S_OK);
+        execute(q, 1, &list);
+        assert_eq!(holds(), !crate::residency::limited_host_ram());
+        // The value is there: what the queue held runs.
+        assert_eq!(crate::fence::signal(fence, 1), S_OK);
+        execute(q, 1, &list);
+        assert!(holds());
+        assert_eq!(reset(list, allocator, null), S_OK);
+        assert!(holds());
+        let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
+        for object in [list, allocator, fence, q] {
+            assert_eq!(release(object), 0);
+        }
     }
 
     #[test]
