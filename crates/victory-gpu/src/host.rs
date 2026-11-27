@@ -535,7 +535,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills; where little RAM limits the
-/// budgets, host lists idle in the pool).
+/// budgets, host lists idle in the pool and chunks of lists' upload buffers
+/// no list holds).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
@@ -567,6 +568,11 @@ fn sweep() {
     crate::resource::let_go_idle();
     // Host lists idle in the pool, where little RAM limits the budgets.
     crate::list::let_go_idle(now);
+    // Chunks of lists' upload buffers no list held for 2 s, the same.
+    let limited = crate::residency::limited_host_ram();
+    for pool in &UPLOAD_CHUNKS {
+        let_go_idle_chunks(pool, now, limited);
+    }
 }
 
 /// The number of the newest submission begun, and of the newest of which all
@@ -2596,6 +2602,10 @@ struct Deferred {
     uploads: Vec<ID3D12Resource>,
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
+    /// The chunks that those of `uploads` cut from a chunk lie in
+    /// ([`HostList::upload`], A9): each goes back to its pool when no list
+    /// holds it any more. After `uploads`, so the buffers go first.
+    chunks: Vec<std::sync::Arc<HeldChunk>>,
     /// Host objects the list's commands name (pipelines, root signatures,
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
@@ -2651,6 +2661,14 @@ impl Deferred {
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
         self.uploads.push(buffer);
+    }
+
+    /// [`Deferred::hold_upload`] for a buffer cut from `chunk`, which is
+    /// held as long: until the list is reset, after its last submission
+    /// ran, the chunk is not cut from again.
+    fn hold_slice(&mut self, buffer: ID3D12Resource, size: u64, chunk: std::sync::Arc<HeldChunk>) {
+        self.hold_upload(buffer, size);
+        self.chunks.push(chunk);
     }
 
     /// The steps recorded last write title memory: what was brought up to
@@ -2751,6 +2769,517 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+    }
+}
+
+/// Where little RAM limits the budgets, the upload buffers of lists' copies
+/// ([`HostList::upload`]) of at most this many bytes are cut from chunks of
+/// it, kept in a pool for the next lists, instead of each being a buffer of
+/// its own (A9): with the card steps of `scripts/play.ps1` every copy made
+/// a shared buffer, of 64 KiB at least, and waited for it to be mapped.
+const UPLOAD_CHUNK: u64 = 4 << 20;
+/// Where a slice of a chunk may start, and so the least it takes: buffers
+/// are placed on 64 KiB.
+const UPLOAD_SLICE: u64 = 64 << 10;
+/// The most chunks a pool keeps that no list holds: past it, a chunk is
+/// freed when the last list that held it lets go.
+const UPLOAD_IDLE_MOST: usize = 16;
+/// How long a chunk no list holds is kept before the sweep lets it go, as
+/// the host lists idle in their pool (`crate::list::let_go_idle`).
+const UPLOAD_IDLE_MS: u64 = 2_000;
+
+/// Chunks of lists' upload buffers alive, and of them those no list holds,
+/// for the memory line.
+pub(crate) static UPLOAD_CHUNKS_ALIVE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a copy's upload buffer of `size` bytes is cut from a chunk: where
+/// little RAM limits the budgets (`limited`), if it fits in one
+/// ([`UPLOAD_CHUNK`]). A larger copy, and every copy elsewhere, has a buffer
+/// of its own, as before.
+fn upload_from_chunk(size: u64, limited: bool) -> bool {
+    limited && size <= UPLOAD_CHUNK
+}
+
+/// The bytes of a chunk that a slice of `size` bytes takes.
+fn slice_len(size: u64) -> u64 {
+    size.max(1).next_multiple_of(UPLOAD_SLICE)
+}
+
+/// How many chunks at the front of a pool's idle ones (the oldest: the
+/// newest are cut from first) the sweep at `now` lets go, by when each came
+/// back (`since`, oldest first): where little RAM limits the budgets
+/// (`limited`), those idle for more than [`UPLOAD_IDLE_MS`]; elsewhere none.
+fn stale_chunks(since: impl IntoIterator<Item = u64>, now: u64, limited: bool) -> usize {
+    if !limited {
+        return 0;
+    }
+    since
+        .into_iter()
+        .take_while(|&back| now.saturating_sub(back) > UPLOAD_IDLE_MS)
+        .count()
+}
+
+/// A chunk of memory that lists' upload buffers are placed in: a heap of
+/// [`UPLOAD_CHUNK`] bytes of upload memory or, with [`card_steps`], of the
+/// memory [`Host::shared_buffer`] makes (the card may fill the buffers).
+struct UploadChunk {
+    heap: ID3D12Heap,
+}
+
+// SAFETY: a D3D12 heap (free-threaded).
+unsafe impl Send for UploadChunk {}
+
+impl UploadChunk {
+    /// A new chunk of the kind `shared` names, resident (and with `shared`
+    /// mapped, as [`Host::shared_buffer`] waits) when this returns.
+    fn new(host: &Host, shared: bool) -> Option<UploadChunk> {
+        let properties = if shared {
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            }
+        } else {
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_UPLOAD,
+                ..Default::default()
+            }
+        };
+        let desc = D3D12_HEAP_DESC {
+            SizeInBytes: UPLOAD_CHUNK,
+            Properties: properties,
+            Alignment: 0,
+            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS | not_resident(),
+        };
+        // Counted as made with the buffers of its kind.
+        let kind = if shared { 2 } else { 0 };
+        MADE[kind].fetch_add(1, Ordering::Relaxed);
+        MADE[kind + 1].fetch_add(UPLOAD_CHUNK, Ordering::Relaxed);
+        let mut heap: Option<ID3D12Heap> = None;
+        // SAFETY: plain creation of a heap.
+        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) }.and_then(|()| {
+            let made = heap.as_ref().ok_or_else(windows::core::Error::empty)?;
+            resident(&host.device, made)?;
+            if shared {
+                mapped(&host.device)?;
+            }
+            Ok(())
+        });
+        match made {
+            Ok(()) => {
+                UPLOAD_CHUNKS_ALIVE[0].fetch_add(1, Ordering::Relaxed);
+                Some(UploadChunk { heap: heap? })
+            }
+            Err(e) => {
+                if !shared {
+                    crate::residency::allocation_error(&e);
+                }
+                tracing::warn!(error = %e, shared, "no chunk for lists' upload buffers");
+                None
+            }
+        }
+    }
+
+    /// A buffer of `size` bytes placed at `at` (a multiple of
+    /// [`UPLOAD_SLICE`]) of the chunk, mapped, in the state and with the
+    /// flags of the buffers [`Host::upload_buffer`] or (`shared`)
+    /// [`Host::shared_buffer`] makes.
+    fn place(
+        &self,
+        host: &Host,
+        shared: bool,
+        at: u64,
+        size: u64,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: if shared {
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS
+            } else {
+                D3D12_RESOURCE_FLAG_NONE
+            },
+            ..Default::default()
+        };
+        let state = if shared {
+            D3D12_RESOURCE_STATE_COMMON
+        } else {
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        let mut data = std::ptr::null_mut();
+        // SAFETY: bytes of a live heap that no other slice is given while
+        // the caller holds the chunk; plain mapping of a CPU-visible buffer.
+        let made = unsafe {
+            host.device
+                .CreatePlacedResource(&self.heap, at, &desc, state, None, &mut buffer)
+                .and_then(|()| {
+                    let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
+                    b.Map(0, None, Some(&mut data))
+                })
+        };
+        #[cfg(feature = "diagnostics")]
+        if made.is_ok()
+            && let Some(b) = &buffer
+        {
+            crate::book::made(b, || "a list's upload buffer cut from a chunk".into());
+        }
+        match made {
+            Ok(()) => Some((buffer?, data.cast())),
+            Err(e) => {
+                tracing::warn!(error = %e, size, at, "no upload buffer in a chunk");
+                None
+            }
+        }
+    }
+}
+
+/// A chunk slices are cut from: held by its pool while it cuts from it, and
+/// by the [`Deferred`] of each list given a slice of it, until that list is
+/// reset (its last submission has run) or dropped. When the last holder
+/// lets go nothing reads its slices any more, and it goes back to its pool.
+struct HeldChunk {
+    chunk: Option<UploadChunk>,
+    pool: &'static Mutex<UploadChunks>,
+}
+
+// SAFETY: as [`UploadChunk`]; the chunk is touched only when the last
+// holder drops it.
+unsafe impl Send for HeldChunk {}
+unsafe impl Sync for HeldChunk {}
+
+impl Drop for HeldChunk {
+    fn drop(&mut self) {
+        if let Some(chunk) = self.chunk.take() {
+            chunk_back(self.pool, chunk);
+        }
+    }
+}
+
+/// A pool of chunks of one kind.
+struct UploadChunks {
+    /// Whether its chunks are of the memory [`Host::shared_buffer`] makes.
+    shared: bool,
+    /// The chunk slices are cut from now, and the bytes cut from it.
+    current: Option<(std::sync::Arc<HeldChunk>, u64)>,
+    /// Chunks no list holds, and when each came back: the oldest first.
+    idle: Vec<(UploadChunk, u64)>,
+}
+
+impl UploadChunks {
+    const fn new(shared: bool) -> Self {
+        UploadChunks {
+            shared,
+            current: None,
+            idle: Vec::new(),
+        }
+    }
+}
+
+/// The pools [`HostList::upload`] cuts from: of upload memory, and of the
+/// memory [`Host::shared_buffer`] makes (with [`card_steps`]).
+static UPLOAD_CHUNKS: [Mutex<UploadChunks>; 2] = [
+    Mutex::new(UploadChunks::new(false)),
+    Mutex::new(UploadChunks::new(true)),
+];
+
+/// A slice of `size` bytes (at most [`UPLOAD_CHUNK`]) of a chunk of `pool`:
+/// its buffer, mapped, and the chunk, which the caller holds for as long as
+/// anything may read the slice. Slices are cut front to back, each from
+/// bytes of its own; a chunk is cut from again only once it came back.
+fn cut_upload(
+    pool: &'static Mutex<UploadChunks>,
+    host: &Host,
+    size: u64,
+) -> Option<(ID3D12Resource, *mut u8, std::sync::Arc<HeldChunk>)> {
+    let len = slice_len(size);
+    let mut chunks = pool.lock().unwrap_or_else(|e| e.into_inner());
+    let shared = chunks.shared;
+    let mut before = None;
+    if !chunks
+        .current
+        .as_ref()
+        .is_some_and(|(_, used)| used + len <= UPLOAD_CHUNK)
+    {
+        // The chunk that came back last, else a new one: made under the
+        // lock, once per 4 MiB of copies, where each copy made and waited
+        // for a buffer of its own before.
+        let next = match chunks.idle.pop() {
+            Some((chunk, _)) => {
+                UPLOAD_CHUNKS_ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                chunk
+            }
+            None => UploadChunk::new(host, shared)?,
+        };
+        let held = std::sync::Arc::new(HeldChunk {
+            chunk: Some(next),
+            pool,
+        });
+        before = chunks.current.replace((held, 0));
+    }
+    let (held, used) = chunks.current.as_mut()?;
+    let (held, at) = (held.clone(), *used);
+    *used += len;
+    drop(chunks);
+    // Outside the lock: the chunk cut from before comes back once no list
+    // holds it (now, if none does).
+    drop(before);
+    let (buffer, data) = held.chunk.as_ref()?.place(host, shared, at, size)?;
+    Some((buffer, data, held))
+}
+
+/// No list holds `chunk` any more: kept for the next, or freed (outside the
+/// lock) past [`UPLOAD_IDLE_MOST`].
+fn chunk_back(pool: &Mutex<UploadChunks>, chunk: UploadChunk) {
+    let freed = {
+        let mut chunks = pool.lock().unwrap_or_else(|e| e.into_inner());
+        if chunks.idle.len() < UPLOAD_IDLE_MOST {
+            chunks.idle.push((chunk, now_ms()));
+            UPLOAD_CHUNKS_ALIVE[1].fetch_add(1, Ordering::Relaxed);
+            None
+        } else {
+            UPLOAD_CHUNKS_ALIVE[0].fetch_sub(1, Ordering::Relaxed);
+            Some(chunk)
+        }
+    };
+    drop(freed);
+}
+
+/// In the sweep: lets go of the chunks of `pool` that no list held for more
+/// than [`UPLOAD_IDLE_MS`] ([`stale_chunks`]); returns how many.
+fn let_go_idle_chunks(pool: &Mutex<UploadChunks>, now: u64, limited: bool) -> usize {
+    let gone: Vec<(UploadChunk, u64)> = {
+        let mut chunks = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = stale_chunks(chunks.idle.iter().map(|(_, back)| *back), now, limited);
+        chunks.idle.drain(..stale).collect()
+    };
+    let count = gone.len() as u64;
+    UPLOAD_CHUNKS_ALIVE[0].fetch_sub(count, Ordering::Relaxed);
+    UPLOAD_CHUNKS_ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+    // Freed outside the lock.
+    drop(gone);
+    count as usize
+}
+
+#[cfg(test)]
+mod upload_chunk_tests {
+    use super::{
+        UPLOAD_CHUNK, UploadChunks, cut_upload, host, let_go_idle_chunks, slice_len, stale_chunks,
+        upload_from_chunk,
+    };
+    use std::sync::{Arc, Mutex};
+    use windows::core::Interface;
+
+    /// A pool of its own for a test, of the kind `shared` names.
+    fn pool(shared: bool) -> &'static Mutex<UploadChunks> {
+        Box::leak(Box::new(Mutex::new(UploadChunks::new(shared))))
+    }
+
+    fn heap_of(chunk: &super::HeldChunk) -> usize {
+        chunk.chunk.as_ref().map_or(0, |c| c.heap.as_raw() as usize)
+    }
+
+    /// Where little RAM limits the budgets, a copy of up to 4 MiB is cut
+    /// from a chunk, and a larger one keeps a buffer of its own.
+    #[test]
+    fn little_ram_cuts_copies_of_up_to_4_mib_from_chunks() {
+        assert!(upload_from_chunk(1, true));
+        assert!(upload_from_chunk(4096, true));
+        assert!(upload_from_chunk(4 << 20, true));
+        assert!(
+            !upload_from_chunk((4 << 20) + 1, true),
+            "a copy larger than a chunk"
+        );
+    }
+
+    /// Elsewhere every copy keeps a buffer of its own, as before.
+    #[test]
+    fn enough_ram_keeps_a_buffer_for_each_copy() {
+        for size in [1, 4096, 4 << 20, (4 << 20) + 1] {
+            assert!(!upload_from_chunk(size, false), "{size} bytes");
+        }
+    }
+
+    /// A slice takes whole 64 KiB, where buffers are placed.
+    #[test]
+    fn a_slice_takes_whole_64_kib() {
+        assert_eq!(slice_len(0), 64 << 10);
+        assert_eq!(slice_len(1), 64 << 10);
+        assert_eq!(slice_len(64 << 10), 64 << 10);
+        assert_eq!(slice_len((64 << 10) + 1), 128 << 10);
+        assert_eq!(slice_len(UPLOAD_CHUNK), UPLOAD_CHUNK);
+    }
+
+    /// The sweep lets go of chunks idle for more than 2 s, oldest first,
+    /// where little RAM limits the budgets; elsewhere none.
+    #[test]
+    fn the_sweep_lets_go_of_chunks_idle_for_more_than_2_s() {
+        assert_eq!(stale_chunks([1000, 2000, 3001, 7000], 5001, true), 2);
+        assert_eq!(stale_chunks([1000, 2000], 3001, true), 1);
+        assert_eq!(stale_chunks([1000], 3000, true), 0, "2 s exactly");
+        assert_eq!(
+            stale_chunks([3002, 1000], 5001, true),
+            0,
+            "from the front only"
+        );
+        assert_eq!(stale_chunks([1000, 2000, 3000], 100_000, false), 0);
+    }
+
+    /// Small copies share one chunk of 4 MiB, each in bytes of its own.
+    #[test]
+    fn small_copies_share_a_4_mib_chunk() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        for shared in [false, true] {
+            let pool = pool(shared);
+            let (a, a_data, a_chunk) = cut_upload(pool, host, 4096).expect("a slice");
+            let (b, b_data, b_chunk) = cut_upload(pool, host, 100).expect("a slice");
+            assert!(Arc::ptr_eq(&a_chunk, &b_chunk), "one chunk for both");
+            assert_ne!(a.as_raw(), b.as_raw(), "a buffer each");
+            // SAFETY: mappings of 4096 and 100 bytes.
+            unsafe {
+                a_data.write_bytes(0xaa, 4096);
+                b_data.write_bytes(0xbb, 100);
+                assert!(
+                    std::slice::from_raw_parts(a_data, 4096)
+                        .iter()
+                        .all(|&x| x == 0xaa)
+                );
+                assert!(
+                    std::slice::from_raw_parts(b_data, 100)
+                        .iter()
+                        .all(|&x| x == 0xbb)
+                );
+                // Their bytes on the card are apart too.
+                let (at_a, at_b) = (a.GetGPUVirtualAddress(), b.GetGPUVirtualAddress());
+                assert!(at_a.abs_diff(at_b) >= 64 << 10, "{at_a:#x} {at_b:#x}");
+            }
+            assert!(pool.lock().unwrap().idle.is_empty());
+        }
+    }
+
+    /// A chunk a list holds a slice of is not cut from again, even once
+    /// the pool cuts from another; it comes back, to be the next one cut
+    /// from, only when its last list lets go (reset after its last
+    /// submission ran). The sweep lets it go once idle for 2 s.
+    #[test]
+    fn a_chunk_comes_back_only_when_no_list_holds_it() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let pool = pool(false);
+        let (a, _, first) = cut_upload(pool, host, 4096).expect("a slice");
+        // What is left of the first does not hold it: the next chunk.
+        let (b, _, second) = cut_upload(pool, host, UPLOAD_CHUNK).expect("a slice");
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(
+            pool.lock().unwrap().idle.is_empty(),
+            "the first is held by its list"
+        );
+        let (c, _, third) = cut_upload(pool, host, UPLOAD_CHUNK).expect("a slice");
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "a chunk held is not cut from again"
+        );
+        assert!(!Arc::ptr_eq(&second, &third));
+        let heap = heap_of(&first);
+        // The list holding the first is reset: it comes back.
+        drop((a, first));
+        assert_eq!(pool.lock().unwrap().idle.len(), 1);
+        let (_d, _, fourth) = cut_upload(pool, host, UPLOAD_CHUNK).expect("a slice");
+        assert_eq!(
+            heap_of(&fourth),
+            heap,
+            "the chunk that came back is cut from next"
+        );
+        assert!(pool.lock().unwrap().idle.is_empty());
+        // The second and third come back (the first is cut from now); the
+        // sweep lets them go once idle for more than 2 s.
+        drop((b, second, c, third));
+        let backs: Vec<u64> = pool
+            .lock()
+            .unwrap()
+            .idle
+            .iter()
+            .map(|(_, at)| *at)
+            .collect();
+        assert_eq!(backs.len(), 2);
+        let (oldest, newest) = (backs[0], backs[1]);
+        assert_eq!(let_go_idle_chunks(pool, oldest + 2000, true), 0);
+        assert_eq!(let_go_idle_chunks(pool, newest + 2001, false), 0);
+        assert_eq!(let_go_idle_chunks(pool, newest + 2001, true), 2);
+        assert!(pool.lock().unwrap().idle.is_empty());
+    }
+
+    /// The buffers `HostList::upload` gives are read by the card from their
+    /// start, as before, whether cut from a chunk or not; the list holds
+    /// the chunks until it is reset, after its submission ran. Elsewhere
+    /// each copy has a buffer of its own and no chunk.
+    #[test]
+    fn a_list_holds_the_chunks_of_its_uploads_until_it_is_reset() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let list = host.new_list().unwrap();
+        const LARGE: u64 = UPLOAD_CHUNK + 4096;
+        let mut ups = Vec::new();
+        for (i, (size, limited)) in [(4096, true), (300, true), (LARGE, true), (4096, false)]
+            .into_iter()
+            .enumerate()
+        {
+            let (buffer, data) = list
+                .upload_for(host, size, limited)
+                .expect("an upload buffer");
+            // SAFETY: a mapping of `size` bytes.
+            unsafe { data.write_bytes(0x11 * (i as u8 + 1), size as usize) };
+            ups.push(buffer);
+        }
+        {
+            let deferred = list.deferred();
+            assert_eq!(deferred.uploads.len(), 4);
+            assert_eq!(
+                deferred.chunks.len(),
+                2,
+                "the large copy and the one elsewhere lie in no chunk"
+            );
+        }
+        let (out, out_data) = host.shared_buffer(4 * 4096).unwrap();
+        // SAFETY: an open list; live buffers.
+        unsafe {
+            for (i, up) in ups.iter().enumerate() {
+                list.list
+                    .CopyBufferRegion(&out, 4096 * i as u64, up, 0, 300);
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+        assert_eq!(host.log_messages(), None);
+        // SAFETY: a mapping of 4 × 4096 bytes; the copies have run.
+        let got = unsafe { std::slice::from_raw_parts(out_data, 4 * 4096) };
+        for i in 0..4 {
+            let at = 4096 * i;
+            assert!(
+                got[at..at + 300].iter().all(|&x| x == 0x11 * (i as u8 + 1)),
+                "upload {i}"
+            );
+        }
+        assert_eq!(list.deferred().chunks.len(), 2, "held until the reset");
+        drop(ups);
+        list.reset();
+        assert!(list.deferred().chunks.is_empty());
+        assert!(list.deferred().uploads.is_empty());
+        list.close();
     }
 }
 
@@ -7634,12 +8163,40 @@ impl HostList {
     }
 
     /// A mapped upload buffer of `size` bytes, alive until the list is
-    /// reset.
-    ///
-    /// shortcut: one buffer per copy; pool them once uploads are frequent.
+    /// reset. Where little RAM limits the budgets, one of up to 4 MiB is cut
+    /// from a chunk kept for the next lists ([`upload_from_chunk`], A9);
+    /// elsewhere each copy has one of its own, as before.
     pub(crate) fn upload(&self, host: &Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        self.upload_for(host, size, crate::residency::limited_host_ram())
+    }
+
+    /// [`HostList::upload`], where little RAM limits the budgets (`limited`)
+    /// or not. A buffer cut from a chunk starts at its own first byte, as
+    /// one of its own does; a chunk that cannot be had leaves the copy one
+    /// of its own.
+    fn upload_for(
+        &self,
+        host: &Host,
+        size: u64,
+        limited: bool,
+    ) -> Option<(ID3D12Resource, *mut u8)> {
         // With [`card_steps`] the card may be the one that fills it.
-        let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(size)? } else { host.upload_buffer(size)? };
+        let shared = card_steps::stage() > 1;
+        if upload_from_chunk(size, limited)
+            && let Some((buffer, data, chunk)) =
+                cut_upload(&UPLOAD_CHUNKS[usize::from(shared)], host, size)
+        {
+            name(&buffer, || {
+                format!("list upload {size:#x} (cut from a chunk)")
+            });
+            self.deferred().hold_slice(buffer.clone(), size, chunk);
+            return Some((buffer, data));
+        }
+        let (buffer, data) = if shared {
+            host.shared_buffer(size)?
+        } else {
+            host.upload_buffer(size)?
+        };
         name(&buffer, || format!("list upload {size:#x}"));
         self.deferred().hold_upload(buffer.clone(), size);
         Some((buffer, data))

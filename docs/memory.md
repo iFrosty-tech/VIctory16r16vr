@@ -119,6 +119,17 @@ reset (the PC out of memory), the log says
 `no host list for a list at its reset` once, and what the list records until
 its next reset is left out. On the `memory, host lists:` line, *parked on
 title lists* then stays near 0.
+The upload buffer a list's copy reads (texture data copied from a buffer,
+zeros for a texture) is cut, if it is 4 MiB or less, from a chunk of 4 MiB
+kept for the next lists, instead of each copy making a buffer of its own and
+waiting for it to be mapped (`crates/victory-gpu/src/host.rs`,
+`upload_from_chunk`). Each takes whole 64 KiB of its chunk. A chunk is cut
+from again only when every list given a part of it was reset, after its last
+submission ran. Up to 16 chunks no list holds are kept, each for at most 2 s
+(the sweep lets go of older ones); past 16, a chunk is freed when its last
+list is reset. The `memory, what holds it:` line counts the chunks and those
+no list holds. A larger copy keeps a buffer of its own. The chunks count as
+made buffers on the `memory:` line, 4 MiB each.
 The bury lag stays 64 and the spare scratch 1 GiB: both guard against device
 losses. Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number
