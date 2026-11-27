@@ -742,6 +742,10 @@ mod tests {
             /// A present this long before a vblank is shown at it.
             latch: f64,
             seed: u64,
+            /// The thread as it runs: from 0.5 s it sees every vblank through
+            /// [`Seen::next`], from a period of the mode's whole hertz (in
+            /// place of one off by `period_error`).
+            mode_hertz: Option<u32>,
         }
 
         pub(super) fn sim(pacing: bool, hertz: f64, phase: f64, secs: f64) -> Sim {
@@ -755,6 +759,16 @@ mod tests {
                 period_error: 1e-4,
                 latch: 0.001,
                 seed: 0x9e37_79b9_7f4a_7c15 ^ (phase * 1e6) as u64 ^ hertz.to_bits(),
+                mode_hertz: None,
+            }
+        }
+
+        /// A display of `hertz` whose mode reads `mode_hertz` (after the
+        /// verifier's recheck of a98c97e).
+        pub(super) fn with_mode(mode_hertz: u32, hertz: f64, phase: f64, secs: f64) -> Sim {
+            Sim {
+                mode_hertz: Some(mode_hertz),
+                ..sim(true, hertz, phase, secs)
             }
         }
 
@@ -793,6 +807,10 @@ mod tests {
             let period = Duration::from_secs_f64(real * (1.0 + s.period_error));
             let mut pacer = Pacer::default();
             let mut out = Out::default();
+            // With `mode_hertz`: the next vblank the thread has not seen, its
+            // wake, and what it has seen.
+            let mut unseen = ((0.5 - s.phase) / real).ceil();
+            let mut thread: Option<Seen> = None;
             let mut ret = 1.0;
             let mut last_tick = (ret / i) as i64;
             let (mut prev_arrival, mut prev_present, mut prev_shown) =
@@ -813,11 +831,29 @@ mod tests {
                 if s.phase + n * real + lateness > arrival {
                     n -= 1.0;
                 }
-                let seen = Seen {
+                let mut seen = Seen {
                     count: n as u64,
                     at: at(s.phase + n * real + lateness),
                     period,
                 };
+                if let Some(mode) = s.mode_hertz {
+                    loop {
+                        let woke = s.phase + unseen * real + s.wake * rng.unit();
+                        if woke > arrival {
+                            break;
+                        }
+                        thread = Some(match thread {
+                            Some(seen) => seen.next(at(woke)),
+                            None => Seen {
+                                count: 0,
+                                at: at(woke),
+                                period: period_of(mode).unwrap(),
+                            },
+                        });
+                        unseen += 1.0;
+                    }
+                    seen = thread.unwrap();
+                }
                 let was = pacer.engaged();
                 let present = if s.pacing {
                     match pacer.step(at(arrival), Some(FRAME), ahead, Some(seen)) {
@@ -862,7 +898,7 @@ mod tests {
         }
     }
 
-    use simulated::{run, sim};
+    use simulated::{run, sim, with_mode};
 
     const PHASES: [f64; 8] = [0.0, 0.002, 0.004, 0.006, 0.008, 0.010, 0.012, 0.0145];
 
@@ -923,8 +959,40 @@ mod tests {
         }
     }
 
-    /// Unpaced, the same menus judder at 60 Hz in some phases (what S1
-    /// describes), so the test above shows a change.
+    /// Blocker 2 again, with the thread as it runs: its period starts from
+    /// the mode's whole hertz (60 for 60.05 or 59.95, 59 for 59.94) and only
+    /// the vblanks it sees refine it.
+    #[test]
+    fn menus_stay_off_the_vblank_from_the_mode_s_whole_hertz() {
+        let secs = 120.0;
+        for (mode, hertz) in [
+            (60, 60.05),
+            (60, 59.95),
+            (60, 60.0),
+            (59, 59.94),
+            (180, 180.0),
+            (120, 120.0),
+        ] {
+            let refreshes = (hertz / 30.0f64).round();
+            let drift = (hertz - refreshes / FRAME.as_secs_f64()).max(0.0) * secs;
+            for &phase in &PHASES {
+                let phase = phase * 60.0 / hertz;
+                let o = run(&with_mode(mode, hertz, phase, secs), |r| {
+                    0.005 + 0.002 * r.unit()
+                });
+                assert!(
+                    o.engages == 1
+                        && o.let_gos == 0
+                        && o.near_vblank == 0
+                        && o.not_shown_for(refreshes as usize) as f64 <= 3.0 + 1.2 * drift,
+                    "mode {mode}, {hertz} Hz, phase {phase}: {o:?}"
+                );
+            }
+        }
+    }
+
+    /// Unpaced, the same menus judder at 60.05 Hz in some phases (what S1
+    /// describes), so the tests above show a change.
     #[test]
     fn unpaced_menus_judder() {
         let judder: usize = PHASES
