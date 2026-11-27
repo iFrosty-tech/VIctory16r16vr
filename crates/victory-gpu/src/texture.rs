@@ -77,6 +77,15 @@ pub(crate) struct Staging {
     /// detiled since ([`LeftOut`]).
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
+    /// The submission being prepared when the staging buffer was last
+    /// detiled (its number, `crate::host::submissions`). What a submission
+    /// detiles is in the host copy once its uploads have run: each takes
+    /// what the buffer holds at the submission's end, and one of its lists
+    /// uploads the texture after any detiling (its own upload, or its
+    /// prelude's). `dirty` can stay set past that, when the detiling came
+    /// after the note of a list's upload; a prelude uploads only what its
+    /// own submission detiled ([`LeftOut`]).
+    detiled_in: std::sync::atomic::AtomicU64,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -1301,6 +1310,12 @@ impl Staging {
         self.dirty.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// The submission being prepared when the staging buffer was last
+    /// detiled (`detiled_in`).
+    pub(crate) fn detiled_in(&self) -> u64 {
+        self.detiled_in.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// An upload of a list being submitted takes what the staging buffer
     /// holds ([`upload_from`]'s step, or the list's prelude's: [`LeftOut`]).
     pub(crate) fn landed(&self) {
@@ -1594,6 +1609,9 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        let preparing = crate::host::submissions().0;
+        self.detiled_in
+            .store(preparing, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
@@ -2043,6 +2061,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
         detiled: std::sync::atomic::AtomicU32::new(0),
+        detiled_in: std::sync::atomic::AtomicU64::new(0),
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
     });

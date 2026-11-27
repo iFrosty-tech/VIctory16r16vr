@@ -6048,6 +6048,8 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let mut marks: Vec<(usize, crate::copystat::Timed)> = Vec::with_capacity(2 * runs.len() + 3);
         let mut batch = Batch::default();
+        // What its refreshes detile is noted as this submission's.
+        batch.textures.submission = this_submission;
         #[cfg(feature = "diagnostics")]
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
@@ -8511,6 +8513,9 @@ trait Staged: Send + Sync + 'static {
     /// Whether the staging buffer was detiled since a submitted list last
     /// uploaded it: the host copy lacks what it holds.
     fn behind(&self) -> bool;
+    /// The submission being prepared when the staging buffer was last
+    /// detiled (its number among those started, [`submissions`]).
+    fn detiled_in(&self) -> u64;
     /// An upload of a list being submitted takes what it holds.
     fn landed(&self);
 }
@@ -8521,6 +8526,9 @@ impl Staged for crate::texture::Staging {
     }
     fn behind(&self) -> bool {
         crate::texture::Staging::behind(self)
+    }
+    fn detiled_in(&self) -> u64 {
+        crate::texture::Staging::detiled_in(self)
     }
     fn landed(&self) {
         crate::texture::Staging::landed(self);
@@ -8534,6 +8542,9 @@ fn staging_key<T>(staging: &std::sync::Arc<T>) -> usize {
 
 /// A submission's textures ([`Batch`]).
 struct Textures<S> {
+    /// The submission's number among those started ([`submissions`]; 0
+    /// outside one).
+    submission: u64,
     /// Staging buffers (by address) refreshed since the last title write,
     /// or due to be.
     checked: std::collections::HashSet<usize>,
@@ -8549,6 +8560,7 @@ struct Textures<S> {
 impl<S> Default for Textures<S> {
     fn default() -> Self {
         Textures {
+            submission: 0,
             checked: Default::default(),
             due: Vec::new(),
             uploaded: Default::default(),
@@ -8597,15 +8609,18 @@ impl<S: Staged> Textures<S> {
     /// Of the staging buffers `left` of the textures a list samples without
     /// recording their upload (`crate::texture::LeftOut`), in its order:
     /// whether its prelude uploads each, which is then noted uploaded. It
-    /// does if no list before it in the submission uploads it and the
+    /// does if no list before it in the submission uploads it and this
     /// submission's refresh of it found a change the host copy lacks: else
     /// the list's draws would sample what the texture held before (with the
     /// title's video decoder writing a ring of textures, an older frame, run
-    /// vblank-pacing L13-L14). Called after the list's steps and before its
-    /// prelude, on the submitting thread, in the submission's order: the
-    /// refreshes of `left` still due are done first, and only they (the
-    /// others keep their place). In front of the steps (`refresh_front`)
-    /// and without wide textures none is due by then.
+    /// vblank-pacing L13-L14). A change an earlier submission found is in
+    /// the host copy already, though the texture may still be noted behind
+    /// (`crate::texture`, `detiled_in`): the next list recorded uploads it
+    /// once more, as before, and a prelude does not. Called after the list's
+    /// steps and before its prelude, on the submitting thread, in the
+    /// submission's order: the refreshes of `left` still due are done first,
+    /// and only they (the others keep their place). In front of the steps
+    /// (`refresh_front`) and without wide textures none is due by then.
     fn left_out(&mut self, left: &[&std::sync::Arc<S>], wide: bool) -> Vec<bool> {
         let open = |uploaded: &std::collections::HashSet<usize>, staging: &std::sync::Arc<S>| {
             !uploaded.contains(&staging_key(staging))
@@ -8624,7 +8639,9 @@ impl<S: Staged> Textures<S> {
         }
         left.iter()
             .map(|staging| {
-                let upload = open(&self.uploaded, staging) && staging.behind();
+                let upload = open(&self.uploaded, staging)
+                    && staging.behind()
+                    && staging.detiled_in() == self.submission;
                 if upload {
                     staging.landed();
                     self.uploaded.insert(staging_key(staging));
@@ -8663,16 +8680,19 @@ mod left_out_tests {
     //! sample.
     use super::{Staged, Textures, staging_key};
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::SeqCst};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 
     /// A texture as a submission sees it: the version of it the title's
-    /// memory holds, the one the staging buffer holds (0: none yet), and the
-    /// notes of `crate::texture::Staging`.
+    /// memory holds, the one the staging buffer holds (0: none yet), the
+    /// notes of `crate::texture::Staging`, and the submissions started
+    /// (`super::STARTED`, of its own here).
     struct Texture {
         title: AtomicU32,
         staged: AtomicU32,
         dirty: AtomicBool,
         uploaded: AtomicBool,
+        detiled_in: AtomicU64,
+        started: AtomicU64,
     }
 
     impl Texture {
@@ -8682,6 +8702,8 @@ mod left_out_tests {
                 staged: AtomicU32::new(0),
                 dirty: AtomicBool::new(true),
                 uploaded: AtomicBool::new(false),
+                detiled_in: AtomicU64::new(0),
+                started: AtomicU64::new(0),
             })
         }
 
@@ -8705,10 +8727,14 @@ mod left_out_tests {
             let title = self.title.load(SeqCst);
             if self.staged.swap(title, SeqCst) != title {
                 self.dirty.store(true, SeqCst);
+                self.detiled_in.store(self.started.load(SeqCst), SeqCst);
             }
         }
         fn behind(&self) -> bool {
             self.dirty.load(SeqCst)
+        }
+        fn detiled_in(&self) -> u64 {
+            self.detiled_in.load(SeqCst)
         }
         fn landed(&self) {
             self.uploaded.store(true, SeqCst);
@@ -8739,17 +8765,52 @@ mod left_out_tests {
             .flat_map(|front| [true, false].map(move |wide| Order { front, wide }))
     }
 
+    /// A step of a submission: a list that samples the texture, or a step
+    /// that writes title memory (`Batch::title_written`, then the write).
+    #[derive(Clone, Copy, Debug)]
+    enum Ev {
+        List(Use),
+        TitleWrite,
+    }
+
     /// One submission of `lists` that sample `t`, prepared as `Host::submit`
     /// prepares it, then run: per list, the version its draws sample, and
     /// the uploads the preludes add. `host` is what the host copy holds.
     fn submit(t: &Arc<Texture>, host: &mut u32, lists: &[Use], order: Order) -> (Vec<u32>, usize) {
-        let mut textures = Textures::<Texture>::default();
+        let evs: Vec<Ev> = lists.iter().map(|&used| Ev::List(used)).collect();
+        let (sampled, added, _) = submit_with(t, host, &evs, order);
+        (sampled, added)
+    }
+
+    /// As [`submit`], with title writes between the lists; also returns the
+    /// version the last title write made (0: none).
+    fn submit_with(
+        t: &Arc<Texture>,
+        host: &mut u32,
+        evs: &[Ev],
+        order: Order,
+    ) -> (Vec<u32>, usize, u32) {
+        let mut textures = Textures::<Texture> {
+            submission: t.started.fetch_add(1, SeqCst) + 1,
+            ..Default::default()
+        };
         // `Batch::refresh_front`: the textures in front of the steps.
         if order.front && order.wide && textures.checks(t) {
             t.refresh();
         }
-        let (mut copied, mut added) = (Vec::new(), 0);
-        for &used in lists {
+        let (mut copied, mut added, mut last) = (Vec::new(), 0, 0);
+        for &ev in evs {
+            let used = match ev {
+                Ev::List(used) => used,
+                Ev::TitleWrite => {
+                    // `Batch::title_written`: the flush, the textures checked
+                    // again after it; then the step writes title memory.
+                    textures.refresh(order.wide);
+                    textures.title_written();
+                    last = t.written();
+                    continue;
+                }
+            };
             // `HostList::run_deferred`: the note of the list's upload, then
             // the texture's refresh (`crate::texture::upload_from`'s steps).
             if used == Use::Upload {
@@ -8783,7 +8844,18 @@ mod left_out_tests {
                 *host
             })
             .collect();
-        (sampled, added)
+        (sampled, added, last)
+    }
+
+    /// A texture uploaded and current in `order` (`host` holds it), and the
+    /// version it holds.
+    fn current(order: Order) -> (Arc<Texture>, u32, u32) {
+        let (t, mut host) = (Texture::new(), 0);
+        let version = t.written();
+        submit(&t, &mut host, &[t.recorded()], order);
+        submit(&t, &mut host, &[t.recorded()], order);
+        assert_eq!(host, version, "{order:?}");
+        (t, host, version)
     }
 
     /// The title's video decoder writes a ring of frame textures: each is
@@ -8923,6 +8995,121 @@ mod left_out_tests {
             textures.asked(&t, wide);
             textures.refresh(wide);
             assert_eq!(t.staged.load(SeqCst), version, "wide {wide}");
+        }
+    }
+
+    /// Several lists of one submission sample a texture the title rewrites
+    /// between them: the lists after the write show the new version.
+    #[test]
+    fn a_title_write_between_lists_is_shown_to_the_lists_after_it() {
+        for order in orders() {
+            for first in [Use::Upload, Use::LeftOut] {
+                let (t, mut host, v1) = current(order);
+                let evs = [
+                    Ev::List(first),
+                    Ev::TitleWrite,
+                    Ev::List(Use::LeftOut),
+                    Ev::List(Use::LeftOut),
+                ];
+                let (sampled, added, v2) = submit_with(&t, &mut host, &evs, order);
+                assert_eq!(&sampled[1..], &[v2, v2], "{first:?} {order:?}");
+                if first == Use::LeftOut {
+                    // Before the write: the version it held, no copy for it.
+                    assert_eq!((sampled[0], added), (v1, 1), "{order:?}");
+                }
+                // And the next submission still shows it.
+                let (sampled, _) = submit(&t, &mut host, &[t.recorded()], order);
+                assert_eq!(sampled, [v2], "{first:?} {order:?}");
+            }
+        }
+    }
+
+    /// A list recorded before the previous submission was prepared (a
+    /// translation thread ahead of `victory-submit`), the texture rewritten
+    /// before each submission: it shows the version its own submission found.
+    #[test]
+    fn a_list_recorded_a_submission_early_shows_the_newest() {
+        for order in orders() {
+            let (t, mut host, _) = current(order);
+            for round in 0..6 {
+                let early = t.recorded();
+                let v = t.written();
+                let (sampled, _) = submit(&t, &mut host, &[t.recorded()], order);
+                assert_eq!(sampled, [v], "round {round}, {order:?}");
+                let v = t.written();
+                let (sampled, _) = submit(&t, &mut host, &[early, Use::LeftOut], order);
+                assert_eq!(sampled, [v, v], "round {round}, early {early:?}, {order:?}");
+            }
+        }
+    }
+
+    /// An unchanged texture gets no prelude copy, however its lists were
+    /// recorded, in every order.
+    #[test]
+    fn an_unchanged_texture_gets_no_prelude_copy() {
+        for order in orders() {
+            let (t, mut host, v) = current(order);
+            for lists in [
+                &[Use::LeftOut][..],
+                &[Use::LeftOut, Use::LeftOut, Use::LeftOut],
+                &[Use::Upload, Use::LeftOut],
+                &[Use::LeftOut, Use::Upload, Use::LeftOut],
+            ] {
+                let (sampled, added) = submit(&t, &mut host, lists, order);
+                assert_eq!(
+                    (sampled, added),
+                    (vec![v; lists.len()], 0),
+                    "{lists:?} {order:?}"
+                );
+            }
+        }
+    }
+
+    /// The decision refreshes only the due textures the list left out; the
+    /// others stay due until the flush. Two textures of one list: only the
+    /// changed one is uploaded; the same staging buffer twice: once.
+    #[test]
+    fn a_list_refreshes_only_what_it_left_out_and_uploads_each_once() {
+        let (a, b, c) = (Texture::new(), Texture::new(), Texture::new());
+        for t in [&a, &b, &c] {
+            t.written();
+            t.refresh();
+            t.landed();
+        }
+        let mut textures = Textures::<Texture>::default();
+        let (va, vb) = (a.written(), b.written());
+        textures.asked(&b, true);
+        textures.asked(&a, true);
+        textures.asked(&c, true);
+        assert_eq!(textures.left_out(&[&a, &c, &a], true), [true, false, false]);
+        assert_eq!(a.staged.load(SeqCst), va);
+        assert_ne!(b.staged.load(SeqCst), vb, "b keeps its place");
+        textures.refresh(true);
+        assert_eq!(b.staged.load(SeqCst), vb);
+    }
+
+    /// A change that the refresh after a list's own upload finds (every order
+    /// but in front with wide textures) leaves the texture's flag set,
+    /// though that upload carried the change: the next list recorded
+    /// uploads once more, as before. A list of the next submission that was
+    /// recorded before that refresh, and so left the texture out, gets no
+    /// prelude copy of what is already there.
+    #[test]
+    fn a_change_its_own_submission_uploaded_gets_no_prelude_copy_later() {
+        for order in orders() {
+            for lists in [[Use::LeftOut, Use::Upload], [Use::Upload, Use::LeftOut]] {
+                let (t, mut host, _) = current(order);
+                let v = t.written();
+                // A list recorded while the flag was set records its upload;
+                // the refresh finds the change after its note (or before it,
+                // in front with wide textures).
+                let (sampled, _) = submit(&t, &mut host, &[Use::Upload], order);
+                assert_eq!(sampled, [v], "{order:?}");
+                let left_set = t.recorded() == Use::Upload;
+                let (sampled, added) = submit(&t, &mut host, &lists, order);
+                assert_eq!(sampled, [v, v], "{lists:?} {order:?}");
+                assert_eq!(added, 0, "{order:?}, flag left set {left_set}, {lists:?}");
+            }
         }
     }
 }
