@@ -1007,10 +1007,11 @@ fn log_memory() {
         "memory: {:.0} MB private ({:.0} MB of it in memory; the PC has {:.0} MB free and {:.0} MB \
          left to commit); host copies of title memory: {} alive {:.0} MB, of them {} windows \
          outside buffers {:.0} MB; windows outside buffers on the card alone, with no RAM side \
-         (not counted in those): {} alive {:.0} MB; snapshot buffers kept: {} reserving {:.0} MB; \
-         staging of textures: {} alive {:.0} MB, {} kept by their texture; host textures: {} \
-         alive {:.0} MB, {} placed in title memory; made so far: {} upload buffers {:.0} MB, {} \
-         shared buffers {:.0} MB, {} card buffers {:.0} MB",
+         (not counted in those): {} alive {:.0} MB; title buffers on the card alone, with no RAM \
+         side (not counted in those either): {} alive {:.0} MB; snapshot buffers kept: {} \
+         reserving {:.0} MB; staging of textures: {} alive {:.0} MB, {} kept by their texture; \
+         host textures: {} alive {:.0} MB, {} placed in title memory; made so far: {} upload \
+         buffers {:.0} MB, {} shared buffers {:.0} MB, {} card buffers {:.0} MB",
         mb(private),
         mb(working),
         mb(free),
@@ -1021,6 +1022,8 @@ fn log_memory() {
         mb(copies[3]),
         copies[6],
         mb(copies[7]),
+        copies[8],
+        mb(copies[9]),
         copies[4],
         mb(copies[5]),
         staged[0],

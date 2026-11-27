@@ -4739,8 +4739,8 @@ impl Host {
 
     /// Whether what goes up to a copy in the card's memory can be read from
     /// title memory itself, into the submission's own memory ([`send::own`]
-    /// and the pass that stores its words): what a window with no RAM side
-    /// needs (`crate::shadow`, `window_card_only`).
+    /// and the pass that stores its words): what a copy with no RAM side
+    /// needs (`crate::shadow`, `window_card_only`, `buffer_card_only`).
     pub(crate) fn sends_from_title(&self) -> bool {
         send::own() && send::ready(self)
     }
@@ -4825,6 +4825,20 @@ impl Host {
         // (Of a copy with a declared range here, that says it.)
         let looked: Vec<&crate::picked::Range> =
             picked.looked.iter().filter(|l| !declared.iter().any(|(s, _)| Arc::ptr_eq(s, &l.0))).collect();
+        // A copy with no RAM side (`Shadow::card_only`) that this
+        // submission's shaders may write, or that is looked at, gets it
+        // before what changed is taken (`card_make_before` would make it
+        // after): the whole of it then goes up ahead of the lists, so the
+        // card's side holds what the RAM side does when what the shaders
+        // wrote is found against it. (Declared writes made it already, but
+        // for a PC that had no memory for it then.)
+        for shadow in declared
+            .iter()
+            .map(|d| &d.0)
+            .chain(looked.iter().map(|l| &l.0))
+        {
+            shadow.make_ram_side();
+        }
         // With the relay: the order of the queue is held from here until
         // what is taken is on the queue, and the taking is numbered.
         let mut order = relay().then(|| QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
@@ -4865,11 +4879,12 @@ impl Host {
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
-        // A window with no RAM side (`Shadow::card_only`) goes up only
-        // through `own`, out of title memory: it is never made without
-        // `send::own`, so this is the PC out of memory for `own`. Its ranges
-        // wait for the next submission (this one's shaders read what its
-        // card side held), and nothing reads a CPU's side it has not.
+        // A copy with no RAM side (`Shadow::card_only`, a window or a title
+        // buffer's) goes up only through `own`, out of title memory: it is
+        // never made without `send::own`, so this is the PC out of memory
+        // for `own`. Its ranges wait for the next submission (this one's
+        // shaders read what its card side held), and nothing reads a CPU's
+        // side it has not.
         if own.is_none()
             && dirty
                 .iter()
@@ -4878,7 +4893,7 @@ impl Host {
             static SAID: AtomicU32 = AtomicU32::new(0);
             if SAID.fetch_add(1, Ordering::Relaxed) < 16 {
                 tracing::warn!(
-                    "no memory for a submission's sends: changes of windows on the card alone wait for the next one"
+                    "no memory for a submission's sends: changes of copies on the card alone wait for the next one"
                 );
             }
             dirty.retain(|(shadow, ranges)| {
@@ -4943,8 +4958,8 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        // (A window with no RAM side has no staging, and
-                        // goes up only through `own`: see above.)
+                        // (A copy with no RAM side has no staging, and goes
+                        // up only through `own`: see above.)
                         if let Some(staging) = staging.filter(|_| own.is_none() && up.is_none()) {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);

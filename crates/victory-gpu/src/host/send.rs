@@ -19,10 +19,10 @@
 //! sends only what changed makes many of, go as pairs of offset and value,
 //! stored by one dispatch per copy; the others as a copy each.
 //!
-//! A window of title memory with no RAM side (`crate::shadow`,
-//! `window_card_only`) has no CPU side to take its bytes from: they are read
-//! out of title memory into the same memory, where a page that is not there
-//! reads as zeros.
+//! A copy of title memory with no RAM side (`crate::shadow`: a window,
+//! `window_card_only`, or a title buffer's, `buffer_card_only`) has no CPU
+//! side to take its bytes from: they are read out of title memory into the
+//! same memory, where a page that is not there reads as zeros.
 
 use super::*;
 use crate::shadow::Shadow;
@@ -225,8 +225,9 @@ pub(super) struct Own {
 const RUNS_AT_A_TIME: usize = 4096;
 
 /// Takes what `dirty` sends up out of the CPU sides, and out of title memory
-/// for windows with no RAM side (`crate::shadow`, `window_card_only`), which
-/// go up only this way: `None` leaves their ranges unsent.
+/// for copies with no RAM side (`crate::shadow`, `window_card_only`,
+/// `buffer_card_only`), which go up only this way: `None` leaves their
+/// ranges unsent.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
     pass(host)?;
@@ -250,12 +251,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     let memory = memory(host, at)?;
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
-    // Out of title memory: of windows with no RAM side.
+    // Out of title memory: of copies with no RAM side.
     let mut titled: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize, bool)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        // A window with no RAM side (`Shadow::card_data` null) sends title
-        // memory itself, from the window's start on: read now, after this
+        // A copy with no RAM side (`Shadow::card_data` null) sends title
+        // memory itself, from the copy's start on: read now, after this
         // submission's refreshes, so as new as they would have taken it or
         // newer (what the title writes later is noted and goes up again).
         let side = shadow.card_data() as usize;
@@ -651,6 +652,119 @@ mod tests {
                     assert!(on_card(host, &shadow) == title, "the card side too");
                 }
             }
+        }
+
+        /// A title buffer's length off the 64 KiB line and off the dword
+        /// line: its card side is [`LEN`] bytes.
+        const BUFFER: usize = LEN - 1001;
+
+        #[test]
+        fn a_buffer_copy_with_no_ram_side_sends_title_memory_up() {
+            let Some(host) = host() else {
+                return; // no host GPU
+            };
+            let title = title(0xa5);
+            let shadow = Shadow::test_card_only_buffer(title.as_ptr() as u64, BUFFER as u64)
+                .expect("a copy on the card");
+            assert!(shadow.carded(), "on the card");
+            assert!(shadow.card_data().is_null(), "no RAM side");
+            assert!(
+                shadow
+                    .card_sides()
+                    .is_some_and(|(staging, before, size)| staging.is_none()
+                        && before.is_none()
+                        && size == LEN as u64)
+            );
+            assert!(shadow.card_held(0, LEN).is_empty(), "nothing held in RAM");
+            let [count, bytes] = crate::shadow::card_only_buffers();
+            assert!(
+                count >= 1 && bytes >= BUFFER as u64,
+                "counted: {count} copies, {bytes} bytes"
+            );
+            let sent = send_up(host, &shadow);
+            assert_eq!(
+                sent,
+                [(0, BUFFER)],
+                "the whole buffer goes up the first time"
+            );
+            assert!(
+                on_card(host, &shadow)[..BUFFER] == title[..BUFFER],
+                "the card holds title memory"
+            );
+            assert!(shadow.card_data().is_null(), "still no RAM side");
+        }
+
+        #[test]
+        fn a_change_to_a_title_buffer_reaches_its_copy_on_the_card_alone_at_the_next_send() {
+            let Some(host) = host() else {
+                return; // no host GPU
+            };
+            let title = title(0x3c);
+            let shadow = Shadow::test_card_only_buffer(title.as_ptr() as u64, BUFFER as u64)
+                .expect("a copy on the card");
+            send_up(host, &shadow);
+            // A dword, a run across a 64 KiB line, and the buffer's last bytes.
+            title[70_000..70_004].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+            title[(3 << 16) - 100..(3 << 16) + 100].fill(0xc3);
+            title[BUFFER - 7..BUFFER].fill(0x9e);
+            let sent = send_up(host, &shadow);
+            let bytes: usize = sent.iter().map(|r| r.1 - r.0).sum();
+            assert!(
+                bytes > 0 && bytes <= 4 << 16,
+                "only the pages written go up: {sent:x?}"
+            );
+            assert!(
+                sent.iter().all(|r| r.1 <= BUFFER),
+                "within the buffer: {sent:x?}"
+            );
+            assert!(
+                on_card(host, &shadow)[..BUFFER] == title[..BUFFER],
+                "the card holds the change"
+            );
+            assert!(
+                send_up(host, &shadow).is_empty(),
+                "nothing changed, nothing goes up"
+            );
+        }
+
+        #[test]
+        fn the_first_declared_write_gives_a_buffer_copy_its_ram_side_filled_whole() {
+            let Some(host) = host() else {
+                return; // no host GPU
+            };
+            let title = title(0x69);
+            let shadow = Shadow::test_card_only_buffer(title.as_ptr() as u64, BUFFER as u64)
+                .expect("a copy on the card");
+            send_up(host, &shadow);
+            // Changed after the last send: the RAM side takes title memory as it is.
+            title[200_000..200_100].fill(0x11);
+            title[BUFFER - 3..BUFFER].fill(0x22);
+            let at = title.as_ptr() as usize + 4096;
+            shadow.writing(at, 256);
+            assert!(!shadow.card_data().is_null(), "a RAM side");
+            assert!(!shadow.card_only());
+            let (staging, _, size) = shadow.card_sides().expect("on the card");
+            let staging = staging.expect("the CPU's side");
+            assert_eq!(size, LEN as u64, "the card side, rounded up to 64 KiB");
+            // SAFETY: a live buffer.
+            assert_eq!(
+                unsafe { staging.GetDesc() }.Width,
+                size,
+                "the RAM side is made of the card side's size"
+            );
+            assert!(
+                shadow.card_held(0, LEN) == title[..BUFFER],
+                "filled whole from title memory, the buffer's length"
+            );
+            assert!(
+                shadow.writes_pending_in(at, at + 256),
+                "the write is declared"
+            );
+            assert_eq!(send(host, &shadow), [(0, BUFFER)], "all of it goes up next");
+            assert!(
+                on_card(host, &shadow)[..BUFFER] == title[..BUFFER],
+                "the card holds it"
+            );
         }
 
         /// The T7.2 verifier's `round_trip`: what the title writes reaches

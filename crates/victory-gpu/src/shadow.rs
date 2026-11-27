@@ -36,9 +36,10 @@ pub(crate) struct Shadow {
     width: std::sync::OnceLock<u64>,
     pub(crate) buffer: ID3D12Resource,
     /// Where the copy's bytes are on the CPU's side ([`Shadow::data`]): null
-    /// for a window in the card's memory with no RAM side
-    /// ([`window_card_only`]) until shaders are declared to write it
-    /// ([`Shadow::make_ram_side`]); set once, never changed after.
+    /// for a window or a title buffer's copy in the card's memory with no RAM
+    /// side ([`window_card_only`], [`buffer_card_only`]) until shaders are
+    /// declared to write it ([`Shadow::make_ram_side`]); set once, never
+    /// changed after.
     data: std::sync::atomic::AtomicPtr<u8>,
     gpu: u64,
     /// Where the title buffer starts and how long it is.
@@ -113,9 +114,10 @@ pub(crate) struct Shadow {
 struct Card {
     /// The CPU's side, in the PC's memory: what `data` maps. Title memory
     /// is copied into it as into any copy, and what changed in it goes to
-    /// the card's side before the next submission. Not there for a window
-    /// with no RAM side ([`window_card_only`]): what changed goes up from
-    /// title memory itself, until [`Shadow::make_ram_side`] makes it.
+    /// the card's side before the next submission. Not there for a copy
+    /// with no RAM side ([`window_card_only`], [`buffer_card_only`]): what
+    /// changed goes up from title memory itself, until
+    /// [`Shadow::make_ram_side`] makes it.
     staging: std::sync::OnceLock<ID3D12Resource>,
     /// Held while [`Shadow::make_ram_side`] makes `staging`.
     making: Mutex<()>,
@@ -357,9 +359,14 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64) -> Option<ID3D12Resource> {
-    let there = card_room_for(size);
-    if there.is_some() || !card_all() || size >= 1 << 30 {
-        return there;
+    card_room_for(size).or_else(|| card_own_for(size))
+}
+
+/// With [`card_all`]: the side shaders see of a title buffer's copy of
+/// `size` bytes, in the PC's memory, where [`card_room_for`] made none.
+fn card_own_for(size: u64) -> Option<ID3D12Resource> {
+    if !card_all() || size >= 1 << 30 {
+        return None;
     }
     // Two sides all the same, the card's in the PC's memory.
     let host = host()?;
@@ -441,6 +448,67 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
     buffer
+}
+
+/// Whether a title buffer's copy that goes to the card's own memory
+/// ([`card_room_for`]) has no CPU side at all (T9 of the 16 GB plan): where
+/// little RAM limits the budgets (`residency::limited_host_ram`;
+/// `VICTORY_RESIDENCY_LIMITED=0`: not) and a submission's sends are its own
+/// (`VICTORY_SEND_OWN=0`: not). Elsewhere such a copy keeps its CPU side of
+/// the same size, as before.
+///
+/// That CPU side is a buffer of the PC's memory the card shares, resident:
+/// in the last step of run 7's loading burst 45 new card copies of title
+/// buffers held 605 MB of it (4 to 94 MB each), a third of the step. As for
+/// a window with no RAM side ([`window_card_only`]), the pages a refresh
+/// finds changed are only noted, and when the submission's sends are taken
+/// they are read from title memory straight into the submission's own memory
+/// (`crate::host::send`) and copied to the card from there: bytes as new as a
+/// refresh would have taken or newer, what the title writes later noted by
+/// the next refresh. The title's buffer copies done for a submission are in
+/// title memory by then, and are noted as any change (`send_copied`).
+///
+/// A copy shaders are declared to write gets its CPU side then, filled whole
+/// from title memory ([`Shadow::make_ram_side`]): what they write is found
+/// against it as for any copy on the card. Unlike windows, title buffers are
+/// often written, so many copies end with both sides as before; the ones
+/// shaders only read keep the RAM. Where the card has no room for the copy
+/// ([`card_room_for`]) it is made in the PC's memory, as before. The copy's
+/// bytes count in the heap pass's copy budget all the same ([`made_here`];
+/// the 16 GB plan's L55): its first send goes through the submission's own
+/// memory, which is RAM. Such copies are not counted with the host copies of
+/// title memory on the memory line, but apart ([`CARD_ONLY_BUFFERS`]).
+fn buffer_card_only() -> bool {
+    static ALONE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALONE.get_or_init(|| {
+        let limited = crate::residency::limited_host_ram();
+        let own = crate::host::sends_own();
+        let alone = buffer_card_only_for(limited, own);
+        tracing::info!(
+            card_only = alone,
+            limited,
+            send_own = own,
+            "copies of title buffers in the card's memory, with no RAM side when card_only"
+        );
+        alone
+    })
+}
+
+/// [`buffer_card_only`]: where little RAM limits the budgets (`limited`) and
+/// a submission's sends are its own (`own`).
+fn buffer_card_only_for(limited: bool, own: bool) -> bool {
+    limited && own
+}
+
+/// Copies of title buffers in the card's memory with no RAM side alive
+/// ([`buffer_card_only`]), and the bytes of title memory they copy.
+static CARD_ONLY_BUFFERS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// [`CARD_ONLY_BUFFERS`]: for the memory line, where they are not counted
+/// with the host copies of title memory.
+#[cfg(any(test, feature = "diagnostics"))]
+pub(crate) fn card_only_buffers() -> [u64; 2] {
+    [0, 1].map(|i| CARD_ONLY_BUFFERS[i].load(Ordering::Relaxed))
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -810,7 +878,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let mut all: Vec<Arc<Shadow>> = buffers_read().values().filter_map(|e| e.shadow.clone()).collect();
     all.extend(LOOSE.write().unwrap_or_else(|e| e.into_inner()).values().cloned());
-    // (A window with no RAM side holds nothing to compare: what goes up from
+    // (A copy with no RAM side holds nothing to compare: what goes up from
     // it is read from title memory then.)
     all.retain(|s| s.place.is_none() && !s.card_only() && s.watched.load(Ordering::Relaxed) == 1);
     all.sort_by_key(|s| s.id);
@@ -877,8 +945,8 @@ pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
 
 /// [`copy_all`] out of title memory (from, to, bytes: apart; `to` memory of
 /// ours), where a page that is not there reads as zeros
-/// (`crate::host::copy_mapped`): what goes up from windows with no RAM side
-/// ([`window_card_only`]). In pieces of about [`WIDE_JOB`] bytes on several
+/// (`crate::host::copy_mapped`): what goes up from copies with no RAM side
+/// ([`Shadow::card_only`]). In pieces of about [`WIDE_JOB`] bytes on several
 /// threads if they are many: a window goes up whole the first time.
 pub(crate) fn copy_all_mapped(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
@@ -2861,8 +2929,13 @@ impl Drop for Shadow {
             crate::inplace::gone(self.window, self.len);
             return;
         }
-        // A window with no RAM side is counted apart (`card_only_window`).
-        let counted = if self.card_only() { &CARD_ONLY } else { &LIVE };
+        // A copy with no RAM side is counted apart (`card_only_window`,
+        // `card_only_buffer`).
+        let counted = if self.card_only() {
+            self.alone_counted()
+        } else {
+            &LIVE
+        };
         counted[0].fetch_sub(1, Ordering::Relaxed);
         counted[1].fetch_sub(self.len, Ordering::Relaxed);
         if self.kept.get_mut().unwrap_or_else(|e| e.into_inner()).1 {
@@ -3663,10 +3736,12 @@ pub(crate) fn let_go_idle() {
 /// For the memory line: host copies alive and their bytes, of them the
 /// windows of memory outside buffers and their bytes, the snapshot buffers
 /// kept for reuse and the bytes they reserve, and the windows in the card's
-/// memory with no RAM side ([`window_card_only`]) and their bytes. Those
-/// are not among the host copies, nor among their windows.
+/// memory with no RAM side ([`window_card_only`]) and their bytes, then the
+/// title buffers' copies in the card's memory with no RAM side
+/// ([`buffer_card_only`]) and their bytes. Those are not among the host
+/// copies, nor among their windows.
 #[cfg(feature = "diagnostics")]
-pub(crate) fn memory() -> [u64; 8] {
+pub(crate) fn memory() -> [u64; 10] {
     let (windows, window_bytes) = {
         let loose = LOOSE.write().unwrap_or_else(|e| e.into_inner());
         // Each copy once: a window may stand under several keys.
@@ -3679,6 +3754,7 @@ pub(crate) fn memory() -> [u64; 8] {
         (seen.len() as u64, bytes)
     };
     let [card_only, card_only_bytes] = card_only_windows();
+    let [buffers_alone, buffers_alone_bytes] = card_only_buffers();
     let (kept, kept_bytes) = {
         let pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         (pool.len() as u64, pool.iter().map(|v| v.capacity() as u64).sum::<u64>())
@@ -3692,6 +3768,8 @@ pub(crate) fn memory() -> [u64; 8] {
         kept_bytes,
         card_only,
         card_only_bytes,
+        buffers_alone,
+        buffers_alone_bytes,
     ]
 }
 
@@ -3826,29 +3904,42 @@ impl Shadow {
         }
     }
 
-    /// Where the copy's bytes are on the CPU's side: null for a window in the
+    /// Where the copy's bytes are on the CPU's side: null for a copy in the
     /// card's memory with no RAM side ([`Shadow::card_only`]).
     fn data(&self) -> *mut u8 {
         self.data.load(Ordering::Acquire)
     }
 
-    /// Whether it is a window in the card's memory with no RAM side
-    /// ([`window_card_only`]): what changes goes up from title memory, and
-    /// nothing reads or writes a CPU's side of it.
+    /// Whether it is a copy in the card's memory with no RAM side, a window
+    /// ([`window_card_only`]) or a title buffer's ([`buffer_card_only`]):
+    /// what changes goes up from title memory, and nothing reads or writes a
+    /// CPU's side of it.
     pub(crate) fn card_only(&self) -> bool {
         self.card.is_some() && self.data().is_null()
     }
 
-    /// Of a window with no RAM side ([`Shadow::card_only`]), when shaders
-    /// are declared to write it: makes its CPU side, as any copy on the card
-    /// has, filled whole from title memory as it is now, and all of it goes
-    /// up before the next submission. What shaders write is found against
-    /// it from then on ([`Shadow::card_merge`]). Whether the copy has a CPU
-    /// side now (true for every other copy); false if the PC had no memory
-    /// for it, and what shaders write to it then stays on the card.
+    /// Where a copy with no RAM side is counted while it has none: windows
+    /// in [`CARD_ONLY`], title buffers' copies in [`CARD_ONLY_BUFFERS`].
+    fn alone_counted(&self) -> &'static [AtomicU64; 2] {
+        if self.window {
+            &CARD_ONLY
+        } else {
+            &CARD_ONLY_BUFFERS
+        }
+    }
+
+    /// Of a copy with no RAM side ([`Shadow::card_only`]), when shaders are
+    /// declared to write it: makes its CPU side, as any copy on the card
+    /// has, filled whole from title memory as it is now (the copy's length,
+    /// in a buffer of the card side's size), and all of it goes up before
+    /// the next submission. What shaders write is found against it from
+    /// then on ([`Shadow::card_merge`]). Whether the copy has a CPU side now
+    /// (true for every other copy); false if the PC had no memory for it,
+    /// and what shaders write to it then stays on the card.
     ///
     /// Windows were never declared written in the runs measured (see
-    /// [`window_card_most`]); this keeps that case right, not fast.
+    /// [`window_card_most`]); title buffers often are, each once
+    /// ([`buffer_card_only`]). This keeps that case right, not fast.
     pub(crate) fn make_ram_side(&self) -> bool {
         let Some(card) = &self.card else {
             return true;
@@ -3864,11 +3955,13 @@ impl Shadow {
             return false;
         };
         took(card.size);
+        let what = if self.window {
+            "title memory"
+        } else {
+            "title buffer"
+        };
         crate::host::name(&staging, || {
-            format!(
-                "title memory {:#x}+{:#x}, the CPU's side",
-                self.start, self.len
-            )
+            format!("{what} {:#x}+{:#x}, the CPU's side", self.start, self.len)
         });
         {
             // Under `copied`'s lock, which a refresh holds from deciding
@@ -3876,26 +3969,34 @@ impl Shadow {
             // while there was no CPU side is read here after that, so it is
             // as new as the note says or newer.
             let _copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-            // (Pages that are not there read as zeros.)
+            // (Pages that are not there read as zeros. A title buffer's card
+            // side is rounded up to 64 KiB: past the copy's length nothing
+            // is sent, as for a copy made with both sides.)
             crate::host::copy_mapped(data, self.start as *const u8, self.len as usize, false);
             let _ = card.staging.set(staging);
             self.data.store(data, Ordering::Release);
         }
         // The card's side holds what was sent so far, maybe older.
         self.card_changed(0, self.len as usize);
-        CARD_ONLY[0].fetch_sub(1, Ordering::Relaxed);
-        CARD_ONLY[1].fetch_sub(self.len, Ordering::Relaxed);
+        let alone = self.alone_counted();
+        alone[0].fetch_sub(1, Ordering::Relaxed);
+        alone[1].fetch_sub(self.len, Ordering::Relaxed);
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(self.len, Ordering::Relaxed);
-        // The first 16, then every 256th.
-        static SAID: AtomicU64 = AtomicU64::new(0);
-        let said = SAID.fetch_add(1, Ordering::Relaxed) + 1;
+        // The first 16, then every 256th, of windows and of buffers apart.
+        static SAID: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+        let said = SAID[usize::from(!self.window)].fetch_add(1, Ordering::Relaxed) + 1;
         if said <= 16 || said.is_multiple_of(256) {
+            let what = if self.window {
+                "a window of title memory"
+            } else {
+                "a title buffer's copy"
+            };
             tracing::info!(
                 said,
                 start = format_args!("{:#x}", self.start),
                 len = self.len,
-                "a window of title memory on the card alone is declared written by shaders: it has a RAM side from now on"
+                "{what} on the card alone is declared written by shaders: it has a RAM side from now on"
             );
         }
         true
@@ -3926,7 +4027,7 @@ impl Shadow {
         if self.place.is_some() {
             return;
         }
-        // A window with no RAM side gets one now, before its first write is
+        // A copy with no RAM side gets one now, before its first write is
         // declared (`writing` makes sure again, at submission).
         self.make_ram_side();
         self.written.store(true, Ordering::Relaxed);
@@ -4757,7 +4858,7 @@ impl Shadow {
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        // (A window with no RAM side holds nothing to look at.)
+        // (A copy with no RAM side holds nothing to look at.)
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1"))
             || self.card_only()
         {
@@ -4880,7 +4981,7 @@ impl Shadow {
         const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        // (A window with no RAM side only notes the runs: nothing to spread.)
+        // (A copy with no RAM side only notes the runs: nothing to spread.)
         if bytes < LONG || !crate::watch::light() || self.card_only() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
@@ -5041,7 +5142,7 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy. Of
-    /// a window with no RAM side ([`Shadow::card_only`]) nothing is read: the
+    /// a copy with no RAM side ([`Shadow::card_only`]) nothing is read: the
     /// range is noted, and goes up from title memory when the submission's
     /// sends are taken (`crate::host::send`).
     fn copy(&self, from: usize, to: usize) -> usize {
@@ -5143,8 +5244,10 @@ impl Shadow {
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
         let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
         if self.card.is_some() {
-            // (Only title buffers' copies are written so, never a window:
-            // one with no RAM side has no reference to keep.)
+            // (Only title buffers' copies are written so, never a window. A
+            // copy with no RAM side has no reference to keep: the placed
+            // copy declared its range written, which made one, unless the PC
+            // had no memory for it, `make_ram_side`.)
             let data = self.data();
             if !data.is_null() {
                 // SAFETY: inside the mapping of the CPU's side, in a range no
@@ -5161,7 +5264,7 @@ impl Shadow {
     }
 
     /// Of a copy in the card's memory: where its CPU side is; null for a
-    /// window with no RAM side ([`Shadow::card_only`]), whose bytes go up
+    /// copy with no RAM side ([`Shadow::card_only`]), whose bytes go up
     /// from title memory, from its start on (`crate::host::send`).
     pub(crate) fn card_data(&self) -> *const u8 {
         self.data()
@@ -5187,7 +5290,7 @@ impl Shadow {
     }
 
     /// Of a copy in the card's memory: the CPU's side (PC memory; none for a
-    /// window with no RAM side), the card side's bytes from before if made
+    /// copy with no RAM side), the card side's bytes from before if made
     /// yet, and their size.
     pub(crate) fn card_sides(
         &self,
@@ -5315,7 +5418,7 @@ impl Shadow {
     /// Returns the bytes written to title memory.
     pub(crate) fn card_merge(&self, at: usize, gpu: &[u8], title: &mut Vec<u8>) -> usize {
         let start = self.start as usize;
-        // (A window with no RAM side, which the PC had no memory for when its
+        // (A copy with no RAM side, which the PC had no memory for when its
         // write was declared, `make_ram_side`: what shaders wrote stays on the
         // card.)
         if self.card.is_none() || self.card_only() || at + gpu.len() > self.len as usize {
@@ -5497,6 +5600,26 @@ impl Shadow {
     /// among the windows.
     pub(crate) fn test_ram_window(start: u64, len: u64, card_only: bool) -> Option<Arc<Shadow>> {
         ram_window(start, len, card_only)
+    }
+
+    /// A copy of the title buffer `[start, start + len)` in the card's
+    /// memory with no RAM side, as [`lookup`] makes one where
+    /// [`buffer_card_only`] holds (whatever this PC's RAM and the room on the
+    /// card), but not among the title buffers and not among the copies whose
+    /// changes a submission takes ([`card_dirty`]): the test takes them
+    /// ([`Shadow::take_dirty`]).
+    pub(crate) fn test_card_only_buffer(start: u64, len: u64) -> Option<Arc<Shadow>> {
+        let size = len.next_multiple_of(1 << 16);
+        let on_card = host()?.uav_buffer(size)?;
+        CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+        Some(Arc::new(card_only_buffer(on_card, start, len, size)))
+    }
+
+    /// The copy [`lookup`] makes of the title buffer `[start, start + len)`
+    /// with a RAM side ([`ram_buffer`]), not among the title buffers.
+    /// `refused`: the card had no room for one with no RAM side.
+    pub(crate) fn test_ram_buffer(start: u64, len: u64, refused: bool) -> Option<Arc<Shadow>> {
+        ram_buffer(start, len, len.next_multiple_of(1 << 16), refused).map(Arc::new)
     }
 }
 
@@ -6087,56 +6210,127 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
-        took(size);
-        crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
-        // A big one, with `cards`: shaders get a buffer in the card's own
-        // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
-            Some(on_card) => {
-                crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
-                    start = format_args!("{:#x}", key.0),
-                    len,
-                    "a buffer's host copy is in the card's memory"
-                );
-                let card = Card {
-                    staging: std::sync::OnceLock::from(buffer),
-                    making: Mutex::default(),
-                    before: Mutex::default(),
-                    dirty: Mutex::default(),
-                    sent: Mutex::default(),
-                touched: Default::default(),
-                    size,
-                };
-                (on_card, Some(card))
-            }
-            None => (buffer, None),
-        };
-        // SAFETY: a live buffer.
-        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        if len >= 16 << 20 {
-            tracing::info!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "large buffer copied to the host"
-            );
-        } else {
-            tracing::debug!(
-                start = format_args!("{:#x}", key.0),
-                len,
-                "buffer copied to the host"
-            );
-        }
-        let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
-        shadow.card = card;
-        let shadow = Arc::new(shadow);
+        let shadow = Arc::new(new_buffer(key.0, len, size, buffer_card_only())?);
         if shadow.card.is_some() {
             CARDED.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::downgrade(&shadow));
         }
         entry.shadow = Some(shadow);
     }
     entry.shadow.clone()
+}
+
+/// A copy of the title buffer `[start, start + len)` (`size` bytes, its
+/// length rounded up), made by [`lookup`] where it is not in place: with
+/// `card_only` ([`buffer_card_only`]) in the card's own memory alone while
+/// it has room there ([`card_room_for`]) and sends can come from title
+/// memory (`Host::sends_from_title`), else as [`ram_buffer`] makes it.
+fn new_buffer(start: u64, len: u64, size: u64, card_only: bool) -> Option<Shadow> {
+    let card_only = card_only && host().is_some_and(crate::host::Host::sends_from_title);
+    if card_only && let Some(on_card) = card_room_for(size) {
+        return Some(card_only_buffer(on_card, start, len, size));
+    }
+    // (With `card_only` the card's room was asked for already.)
+    ram_buffer(start, len, size, card_only)
+}
+
+/// A title buffer's copy with no RAM side ([`buffer_card_only`]): `on_card`
+/// (`size` bytes, counted in [`CARD_BYTES`]) is the only side, and what
+/// changes goes up from title memory. Counted in [`CARD_ONLY_BUFFERS`], not
+/// with the host copies of title memory. Its bytes count in the heap pass's
+/// copy budget as the RAM copy's would ([`made_here`]): what its first send
+/// takes goes through the submission's own memory, which is RAM.
+fn card_only_buffer(on_card: ID3D12Resource, start: u64, len: u64, size: u64) -> Shadow {
+    crate::host::name(&on_card, || {
+        format!("title buffer {start:#x}+{len:#x} on the card alone")
+    });
+    tracing::info!(
+        start = format_args!("{start:#x}"),
+        len,
+        "a buffer's host copy is in the card's memory, with no RAM side"
+    );
+    // SAFETY: a live buffer.
+    let gpu = unsafe { on_card.GetGPUVirtualAddress() };
+    say_buffer_copied(start, len);
+    let mut shadow = Shadow::new(on_card, std::ptr::null_mut(), gpu, start, len);
+    took(size);
+    LIVE[0].fetch_sub(1, Ordering::Relaxed);
+    LIVE[1].fetch_sub(len, Ordering::Relaxed);
+    CARD_ONLY_BUFFERS[0].fetch_add(1, Ordering::Relaxed);
+    CARD_ONLY_BUFFERS[1].fetch_add(len, Ordering::Relaxed);
+    shadow.card = Some(Card {
+        staging: std::sync::OnceLock::new(),
+        making: Mutex::default(),
+        before: Mutex::default(),
+        dirty: Mutex::default(),
+        sent: Mutex::default(),
+        touched: Default::default(),
+        size,
+    });
+    shadow
+}
+
+/// A title buffer's copy with a RAM side, as before: a buffer in the PC's
+/// memory, which shaders read and write, or the CPU's side of one in the
+/// card's memory while there is room there ([`card_for`]). With `refused`
+/// the card had no room for one with no RAM side ([`new_buffer`]), and is
+/// not asked again: only [`card_own_for`] is.
+fn ram_buffer(start: u64, len: u64, size: u64, refused: bool) -> Option<Shadow> {
+    let (buffer, data) = host()?.shared_buffer(size)?;
+    took(size);
+    crate::host::name(&buffer, || format!("title buffer {start:#x}+{len:#x}"));
+    // A big one, with `cards`: shaders get a buffer in the card's own
+    // memory, and the one just made is the CPU's side.
+    let on_card = if refused {
+        card_own_for(size)
+    } else {
+        card_for(size)
+    };
+    let (buffer, card) = match on_card {
+        Some(on_card) => {
+            crate::host::name(&on_card, || {
+                format!("title buffer {start:#x}+{len:#x} on the card")
+            });
+            tracing::info!(
+                start = format_args!("{start:#x}"),
+                len,
+                "a buffer's host copy is in the card's memory"
+            );
+            let card = Card {
+                staging: std::sync::OnceLock::from(buffer),
+                making: Mutex::default(),
+                before: Mutex::default(),
+                dirty: Mutex::default(),
+                sent: Mutex::default(),
+                touched: Default::default(),
+                size,
+            };
+            (on_card, Some(card))
+        }
+        None => (buffer, None),
+    };
+    // SAFETY: a live buffer.
+    let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+    say_buffer_copied(start, len);
+    let mut shadow = Shadow::new(buffer, data, gpu, start, len);
+    shadow.card = card;
+    Some(shadow)
+}
+
+/// Says that the title buffer `[start, start + len)` got its copy.
+fn say_buffer_copied(start: u64, len: u64) {
+    if len >= 16 << 20 {
+        tracing::info!(
+            start = format_args!("{start:#x}"),
+            len,
+            "large buffer copied to the host"
+        );
+    } else {
+        tracing::debug!(
+            start = format_args!("{start:#x}"),
+            len,
+            "buffer copied to the host"
+        );
+    }
 }
 
 /// Titles also use memory outside any buffer object as GPU memory (
@@ -7137,6 +7331,204 @@ mod card_only_tests {
         assert!(!window.carded(), "no card side");
         assert!(!window.card_data().is_null(), "a RAM side");
         assert_eq!(took, window.span().1);
+    }
+}
+
+/// Copies of title buffers in the card's memory with no RAM side
+/// ([`buffer_card_only`], T9 of the 16 GB plan): when they are made, what
+/// they count in the heap pass's copy budget ([`made_here`]), and what is
+/// made where the card has no room. Sends are in `crate::host::send`'s
+/// tests.
+#[cfg(test)]
+mod buffer_card_tests {
+    use super::{
+        CARD_BYTES, Shadow, buffer_card_only, buffer_card_only_for, card_all, card_limits,
+        card_only_buffers, find, made_here, register, unregister,
+    };
+    use std::sync::atomic::Ordering;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+    };
+
+    /// Held by the tests that make copies through `find` and look at their
+    /// kind, and by the one that takes the room on the card away.
+    static ROOM: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    const MIB: u64 = 1 << 20;
+
+    /// Write-watched title memory of the test's own (never given back), `len`
+    /// bytes.
+    fn title(len: u64) -> u64 {
+        // SAFETY: a plain allocation of our own.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len as usize,
+                MEM_RESERVE | MEM_COMMIT | 0x20_0000,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!at.is_null());
+        at as u64
+    }
+
+    /// What `make` made, and the bytes the calling thread noted for the heap
+    /// pass's copy budget meanwhile.
+    fn made<T>(make: impl FnOnce() -> T) -> (T, u64) {
+        let before = made_here();
+        let out = make();
+        (out, made_here().wrapping_sub(before))
+    }
+
+    /// The copy `find` makes of a title buffer of `len` bytes, registered for
+    /// the call alone, and the bytes noted for the heap pass meanwhile.
+    fn found(resource: usize, len: u64) -> (std::sync::Arc<Shadow>, u64) {
+        let at = title(len);
+        register(resource, at, len);
+        let (copy, took) = made(|| find(at, 64));
+        unregister(resource, at);
+        (copy.expect("a copy"), took)
+    }
+
+    #[test]
+    fn little_ram_puts_buffer_copies_on_the_card_alone() {
+        assert!(buffer_card_only_for(true, true));
+    }
+
+    #[test]
+    fn enough_ram_keeps_the_ram_side_of_buffer_copies_on_the_card() {
+        assert!(!buffer_card_only_for(false, true));
+        assert!(!buffer_card_only_for(false, false));
+    }
+
+    #[test]
+    fn buffer_copies_on_the_card_alone_need_sends_of_their_own() {
+        // `VICTORY_SEND_OWN=0` sends up from the CPU's side, which such a
+        // copy has not: copies keep both sides, as on a larger PC.
+        assert!(!buffer_card_only_for(true, false));
+    }
+
+    #[test]
+    fn a_buffer_copy_on_the_card_alone_counts_its_size_in_the_heap_pass_budget() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        // A length off the 64 KiB line: the card side is rounded up.
+        let len = MIB + 100;
+        let (copy, took) = made(|| Shadow::test_card_only_buffer(title(len), len));
+        let copy = copy.expect("a copy on the card");
+        assert!(copy.carded() && copy.card_only(), "no RAM side");
+        assert_eq!(
+            took,
+            MIB + (64 << 10),
+            "what the copy with a RAM side counted: its first send goes through upload memory in RAM"
+        );
+        let [count, bytes] = card_only_buffers();
+        assert!(
+            count >= 1 && bytes >= len,
+            "counted apart: {count} copies, {bytes} bytes"
+        );
+    }
+
+    #[test]
+    fn a_buffer_copy_with_a_ram_side_counts_its_size_as_before() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        let len = MIB + 100;
+        // `true`: the card had no room for one with no RAM side.
+        for refused in [false, true] {
+            let (copy, took) = made(|| Shadow::test_ram_buffer(title(len), len, refused));
+            let copy = copy.expect("a copy");
+            assert!(!copy.card_data().is_null(), "a RAM side");
+            assert_eq!(took, MIB + (64 << 10), "refused {refused}");
+        }
+    }
+
+    /// Where little RAM does not limit the budgets: a buffer big enough for
+    /// the card ([`card_limits`]) gets its card side and its RAM side, as
+    /// before, which takes title memory.
+    #[test]
+    fn a_buffer_copy_made_as_before_keeps_its_ram_side_beside_the_card_side() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        let _room = ROOM.lock().unwrap_or_else(|e| e.into_inner());
+        let len = card_limits().0.max(MIB);
+        let at = title(len);
+        // SAFETY: `len` bytes just committed, of the test's own.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, len as usize) };
+        for (i, b) in bytes.iter_mut().enumerate() {
+            *b = (i * 7 + i / 251) as u8;
+        }
+        let copy = Shadow::test_ram_buffer(at, len, false).expect("a copy");
+        assert!(!copy.card_data().is_null(), "a RAM side");
+        assert!(!copy.card_only());
+        copy.update(at as usize, len as usize);
+        // SAFETY: the RAM side's mapping, `len` bytes.
+        let held = unsafe { std::slice::from_raw_parts(copy.card_data(), len as usize) };
+        assert!(held == bytes, "the RAM side holds title memory");
+        // (No card side only where the card had no room at this moment.)
+        if copy.carded() {
+            assert!(
+                copy.card_sides()
+                    .is_some_and(|(staging, ..)| staging.is_some()),
+                "both sides"
+            );
+        }
+    }
+
+    /// The copy `find` makes, in this process's settings (the pure tests
+    /// above hold the others).
+    #[test]
+    fn a_buffer_copy_find_makes_is_of_the_kind_its_settings_say() {
+        let Some(host) = crate::host::host() else {
+            return; // no host GPU
+        };
+        let _room = ROOM.lock().unwrap_or_else(|e| e.into_inner());
+        let len = card_limits().0.max(MIB) + 100;
+        let (copy, took) = found(0x7e9_0001, len);
+        assert_eq!(
+            took,
+            len.next_multiple_of(1 << 16),
+            "its size counts in the heap pass's budget"
+        );
+        // (No card side only where the card had no room at this moment.)
+        if copy.carded() {
+            assert_eq!(
+                copy.card_only(),
+                buffer_card_only() && host.sends_from_title(),
+                "no RAM side exactly where little RAM limits the budgets"
+            );
+        } else {
+            assert!(!copy.card_data().is_null(), "a RAM side");
+        }
+    }
+
+    /// With the room on the card taken ([`card_limits`]' most), a new copy
+    /// is made in RAM as before, and counts its size as before.
+    #[test]
+    fn a_buffer_the_card_has_no_room_for_keeps_its_ram_side() {
+        if crate::host::host().is_none() {
+            return; // no host GPU
+        }
+        let _room = ROOM.lock().unwrap_or_else(|e| e.into_inner());
+        let len = card_limits().0.max(MIB) + 100;
+        // Past the most, by more than the copies other tests may let go
+        // meanwhile.
+        let most = card_limits().1;
+        let pad = most.saturating_sub(CARD_BYTES[0].load(Ordering::Relaxed)) + (4 << 30);
+        CARD_BYTES[0].fetch_add(pad, Ordering::Relaxed);
+        let (copy, took) = found(0x7e9_0002, len);
+        CARD_BYTES[0].fetch_sub(pad, Ordering::Relaxed);
+        assert!(!copy.card_data().is_null(), "a RAM side");
+        assert!(!copy.card_only());
+        assert_eq!(
+            copy.carded(),
+            card_all(),
+            "a card side only in the PC's memory, with VICTORY_CARD_ALL=1"
+        );
+        assert_eq!(took, len.next_multiple_of(1 << 16));
     }
 }
 
