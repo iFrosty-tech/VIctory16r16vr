@@ -9175,8 +9175,6 @@ struct Presenter {
     /// The display the window is on, and when that was last read.
     display: Option<Display>,
     display_read: Option<std::time::Instant>,
-    /// The frame clock's waits ahead of it and behind it, at the last present.
-    waits: (u64, u64),
     /// Slips logged so far, and when the last line about them was.
     slips_said: (u64, Option<std::time::Instant>),
     #[cfg(feature = "diagnostics")]
@@ -9265,15 +9263,11 @@ fn pace(p: &mut Presenter) {
         return;
     }
     p.watch_display();
-    // Ahead of the frame clock: its waits since the last present slept.
-    let waits = crate::frame::waits();
-    let ahead = waits.0 > p.waits.0 && waits.1 == p.waits.1;
-    p.waits = waits;
     let seen = crate::vblank::seen();
     let was = p.pacer.engaged();
     let _waiting = crate::timeline::span("the wait for the display's refresh");
     let interval = crate::frame::interval();
-    if let Step::At(at) = p.pacer.step(Instant::now(), interval, ahead, seen) {
+    if let Step::At(at) = p.pacer.step(Instant::now(), interval, seen) {
         sleep_until(at);
     }
     let period_ms = seen.map_or(0.0, |s| s.period.as_secs_f64() * 1e3);
@@ -10064,7 +10058,6 @@ impl Host {
                 pacer: crate::vblank::Pacer::default(),
                 display: None,
                 display_read: None,
-                waits: crate::frame::waits(),
                 slips_said: (0, None),
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),

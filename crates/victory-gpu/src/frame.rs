@@ -120,21 +120,6 @@ pub(crate) fn interval() -> Option<Duration> {
     clock().as_ref().map(|c| c.interval)
 }
 
-/// Waits that slept to their tick (the title was ahead of its clock), and
-/// waits that ended at once on a tick that had passed (it was behind).
-static AHEAD: AtomicU64 = AtomicU64::new(0);
-static BEHIND: AtomicU64 = AtomicU64::new(0);
-
-/// How many waits so far were ahead of the clock and how many behind: only
-/// frames ahead of it are put on the display's refresh (`crate::vblank`).
-#[cfg_attr(not(windows), allow(dead_code))]
-pub(crate) fn waits() -> (u64, u64) {
-    (
-        AHEAD.load(Ordering::Relaxed),
-        BEHIND.load(Ordering::Relaxed),
-    )
-}
-
 /// Frames begun so far (frame waits that ended).
 pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
@@ -202,14 +187,12 @@ pub(crate) extern "system" fn wait(
     // time-out shorter than a tick) answer as before.
     // `VICTORY_LATE_WAITS=1` sleeps to the next tick, as before.
     static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let mut behind = false;
     if !*SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
         && limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
         tick -= 1;
         wait = Duration::ZERO;
-        behind = true;
     }
     let _called = crate::timeline::span("the title's frame wait");
     let hr = if wait > limit {
@@ -220,11 +203,6 @@ pub(crate) extern "system" fn wait(
             std::thread::sleep(wait);
         }
         last(kind).fetch_max(tick, Ordering::Relaxed);
-        if behind {
-            BEHIND.fetch_add(1, Ordering::Relaxed);
-        } else if !wait.is_zero() {
-            AHEAD.fetch_add(1, Ordering::Relaxed);
-        }
         S_OK
     };
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -418,16 +396,5 @@ mod tests {
         // Even when a flip wait begins on the tick another just ended on.
         let (tick, _) = next_tick(FLIP);
         assert!(tick > flips[3]);
-
-        // The flips slept to their ticks: ahead of the clock. One that comes
-        // two ticks late ends at once: behind it.
-        let (ahead, behind) = waits();
-        assert!(ahead > 0);
-        std::thread::sleep(Duration::from_millis(130));
-        assert_eq!(
-            wait(null, FLIP, u32::MAX, std::ptr::null(), 0, &mut token),
-            S_OK
-        );
-        assert_eq!(waits(), (ahead, behind + 1));
     }
 }

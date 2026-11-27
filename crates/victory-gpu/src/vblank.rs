@@ -16,26 +16,30 @@
 //! the vblanks afresh, so nothing is extrapolated for long.
 //!
 //! Only frames that keep to the interval are paced (the menus and the
-//! videos). Pacing starts after [`ENGAGE_AFTER`] frames in a row whose frame
-//! waits slept to their tick (the title ahead of its clock), each within an
-//! eighth of the interval of the one before. It stops at a frame that took
-//! longer than the interval since the last present. A scene slower than the
-//! interval (the world at about 19 frames a second, or one at 28) presents as
-//! before, at once. A frame that comes just too late for its refresh (the
-//! title's clock and the display drift apart: at 60.05 Hz, one refresh every
-//! 20 s) goes on the next one, and pacing goes on.
+//! videos). Pacing starts once [`ENGAGE_AFTER`] frames in a row each came
+//! within an eighth of the interval of the one before and, together, took no
+//! more than as many intervals and a 32nd of one. The title's clock is
+//! absolute, so a scene that keeps up averages the interval exactly, even when
+//! a heavy one (the video after the title screen) is a millisecond late on
+//! some ticks; one that does not keeps falling behind it. Pacing stops at a
+//! frame that took longer than the interval since the last present. A scene
+//! slower than the interval (the world at about 19 frames a second, or one at
+//! 28 or 29.9) presents as before, at once. A frame that comes just too late
+//! for its refresh (the title's clock and the display drift apart: at 60.05
+//! Hz, one refresh every 20 s) goes on the next one, and pacing goes on.
 //!
 //! The display and its rate come from the presenter, read again every second:
 //! a change of rate or of display starts the count over. The mode's whole
 //! hertz give the first period; the vblanks refine it.
 
+use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Dxgi::IDXGIOutput;
 
 /// Frames in a row that keep to the interval before presents are paced.
-pub(crate) const ENGAGE_AFTER: u32 = 10;
+pub(crate) const ENGAGE_AFTER: u32 = 30;
 
 /// How far from a whole number of refreshes a frame interval may be, as a
 /// share of the interval.
@@ -263,8 +267,9 @@ pub(crate) struct Pacer {
     refreshes: u32,
     /// Whether presents are paced now.
     engaged: bool,
-    /// While not paced: frames in a row that kept to the interval.
-    keeping_up: u32,
+    /// While not paced: when the last frames in a row came, each within an
+    /// eighth of the interval of the one before (at most ENGAGE_AFTER + 1).
+    arrivals: VecDeque<Instant>,
     /// When the last present came (before any wait).
     last_arrival: Option<Instant>,
     /// When the last present went (after any wait).
@@ -290,13 +295,11 @@ impl Pacer {
     }
 
     /// A present comes at `now`, with frames of `interval` (`None`: the
-    /// title has set none); `ahead`: the title's frame waits since the last
-    /// present slept to their tick; `seen`: the display's vblanks.
+    /// title has set none); `seen`: the display's vblanks.
     pub(crate) fn step(
         &mut self,
         now: Instant,
         interval: Option<Duration>,
-        ahead: bool,
         seen: Option<Seen>,
     ) -> Step {
         let last = self.last_arrival.replace(now);
@@ -325,12 +328,22 @@ impl Pacer {
         };
         let middle = |vblank: u64| when(vblank) + period / 2;
         if !self.engaged {
-            let kept_up = ahead
-                && last.is_some_and(|last| {
-                    now.saturating_duration_since(last) <= interval + interval / 8
+            let kept_up = last
+                .is_some_and(|last| now.saturating_duration_since(last) <= interval + interval / 8);
+            if !kept_up {
+                self.arrivals.clear();
+            }
+            self.arrivals.push_back(now);
+            if self.arrivals.len() > ENGAGE_AFTER as usize + 1 {
+                self.arrivals.pop_front();
+            }
+            // On average to the interval: the title's clock is not falling
+            // behind.
+            let steady = self.arrivals.len() > ENGAGE_AFTER as usize
+                && self.arrivals.front().is_some_and(|first| {
+                    now.saturating_duration_since(*first) <= interval * ENGAGE_AFTER + interval / 32
                 });
-            self.keeping_up = if kept_up { self.keeping_up + 1 } else { 0 };
-            if self.keeping_up < ENGAGE_AFTER {
+            if !steady {
                 return Step::Now;
             }
             self.engaged = true;
@@ -354,9 +367,10 @@ impl Pacer {
         if now < middle(target) {
             return self.go(target, middle(target));
         }
-        // Past the middle, not near the next vblank: shown as if it had
-        // waited.
-        if now < when(target) + period * 5 / 8 {
+        // Past the middle, not near the next vblank (a quarter refresh, at
+        // least 2 ms, before it): shown as if it had waited. A heavy scene's
+        // frames that come a little late one after another stay on time.
+        if now + (period / 4).max(Duration::from_millis(2)) < when(target) + period {
             self.shown = Some(target);
             return Step::Now;
         }
@@ -379,7 +393,7 @@ impl Pacer {
     /// Presents as they come, until frames keep to the interval again.
     pub(crate) fn let_go(&mut self) {
         self.engaged = false;
-        self.keeping_up = 0;
+        self.arrivals.clear();
         self.shown = None;
     }
 }
@@ -425,7 +439,7 @@ mod tests {
         for i in 0..ENGAGE_AFTER {
             let t = start + FRAME * i;
             assert_eq!(
-                pacer.step(t, Some(FRAME), true, Some(grid(base, period, t))),
+                pacer.step(t, Some(FRAME), Some(grid(base, period, t))),
                 Step::Now
             );
         }
@@ -436,7 +450,7 @@ mod tests {
             seen.count + 1
         };
         assert_eq!(
-            pacer.step(at, Some(FRAME), true, Some(seen)),
+            pacer.step(at, Some(FRAME), Some(seen)),
             Step::At(middle(base, period, target))
         );
         assert!(pacer.engaged());
@@ -494,34 +508,55 @@ mod tests {
         for i in 0..100 {
             let t = base + ms(53.0) * i;
             assert_eq!(
-                pacer.step(t, Some(FRAME), false, Some(grid(base, p, t))),
+                pacer.step(t, Some(FRAME), Some(grid(base, p, t))),
                 Step::Now
             );
         }
         assert!(!pacer.engaged());
     }
 
-    /// A1: a scene just under the rate (35 ms frames, behind the title's
-    /// clock) is not paced, though each frame comes within an eighth of the
-    /// interval of the one before.
+    /// A1: a scene just under the rate (35 or 33.5 ms frames: the title's
+    /// clock falls behind) is not paced, though each frame comes within an
+    /// eighth of the interval of the one before.
     #[test]
-    fn frames_behind_their_clock_are_not_paced() {
+    fn a_scene_under_the_rate_is_not_paced() {
         let (base, p) = (Instant::now(), hz(60.0));
-        let mut pacer = Pacer::default();
-        for i in 0..200 {
-            let t = base + ms(35.0) * i;
-            assert_eq!(
-                pacer.step(t, Some(FRAME), false, Some(grid(base, p, t))),
-                Step::Now
-            );
+        for frame in [35.0, 33.5] {
+            let mut pacer = Pacer::default();
+            for i in 0..200 {
+                let t = base + ms(frame) * i;
+                assert_eq!(
+                    pacer.step(t, Some(FRAME), Some(grid(base, p, t))),
+                    Step::Now,
+                    "{frame} ms"
+                );
+            }
+            assert!(!pacer.engaged());
         }
-        assert!(!pacer.engaged());
     }
 
-    /// A1: frames ahead of their clock (menus, videos) are paced after
+    /// A1, the video after the title screen: a heavy scene that keeps up is
+    /// a millisecond or so late on some of its ticks, and is paced all the
+    /// same.
+    #[test]
+    fn frames_a_little_late_on_their_ticks_are_paced() {
+        let (base, p) = (Instant::now(), hz(60.0));
+        let late = [0.0, 1.5, 0.3, 1.2, 0.8, 0.1, 1.4];
+        let mut pacer = Pacer::default();
+        let engaged_at = (0..2 * ENGAGE_AFTER).find(|&i| {
+            let t = base + FRAME * i + ms(late[i as usize % late.len()]);
+            matches!(
+                pacer.step(t, Some(FRAME), Some(grid(base, p, t))),
+                Step::At(_)
+            )
+        });
+        assert_eq!(engaged_at, Some(ENGAGE_AFTER));
+    }
+
+    /// A1: frames that keep to the interval (menus, videos) are paced after
     /// ENGAGE_AFTER of them in a row, in the middle of a refresh.
     #[test]
-    fn frames_ahead_of_their_clock_are_paced_after_a_few() {
+    fn frames_that_keep_to_the_interval_are_paced_after_a_few() {
         let (base, p) = (Instant::now(), hz(60.0));
         let mut pacer = Pacer::default();
         let at = base + Duration::from_secs(1) + ms(3.0);
@@ -537,26 +572,26 @@ mod tests {
         );
     }
 
-    /// One frame behind its clock starts the count again.
+    /// A late frame (40 ms) starts the count again.
     #[test]
-    fn a_frame_behind_its_clock_starts_the_count_again() {
+    fn a_late_frame_starts_the_count_again() {
         let (base, p) = (Instant::now(), hz(60.0));
+        let step =
+            |pacer: &mut Pacer, t: Instant| pacer.step(t, Some(FRAME), Some(grid(base, p, t)));
         let mut pacer = Pacer::default();
         let mut t = base;
-        for i in 0..2 * ENGAGE_AFTER - 2 {
+        for _ in 0..ENGAGE_AFTER {
             t += FRAME;
-            let ahead = i != ENGAGE_AFTER - 2;
-            assert_eq!(
-                pacer.step(t, Some(FRAME), ahead, Some(grid(base, p, t))),
-                Step::Now,
-                "frame {i}"
-            );
+            assert_eq!(step(&mut pacer, t), Step::Now);
+        }
+        t += ms(40.0);
+        assert_eq!(step(&mut pacer, t), Step::Now);
+        for i in 0..ENGAGE_AFTER - 1 {
+            t += FRAME;
+            assert_eq!(step(&mut pacer, t), Step::Now, "frame {i}");
         }
         t += FRAME;
-        assert!(matches!(
-            pacer.step(t, Some(FRAME), true, Some(grid(base, p, t))),
-            Step::At(_)
-        ));
+        assert!(matches!(step(&mut pacer, t), Step::At(_)));
     }
 
     /// A3: an early frame goes in the middle of the refresh k after the
@@ -568,42 +603,49 @@ mod tests {
         let shown = engaged(&mut pacer, base, p, base + Duration::from_secs(1) + ms(3.0));
         let t = middle(base, p, shown) + ms(6.0);
         assert_eq!(
-            pacer.step(t, Some(FRAME), false, Some(grid(base, p, t))),
+            pacer.step(t, Some(FRAME), Some(grid(base, p, t))),
             Step::At(middle(base, p, shown + 2))
         );
         let t = middle(base, p, shown + 2) + ms(20.0);
         assert_eq!(
-            pacer.step(t, Some(FRAME), false, Some(grid(base, p, t))),
+            pacer.step(t, Some(FRAME), Some(grid(base, p, t))),
             Step::At(middle(base, p, shown + 4))
         );
         assert!(pacer.engaged());
     }
 
-    /// A frame a little past the middle of its refresh goes at once; the
-    /// next, an interval later and just too late for its refresh (the
-    /// title's clock drifting from a faster display), goes in the middle of
-    /// the next one, and the frame after k refreshes after that.
+    /// Frames past the middle of their refresh go at once while a quarter
+    /// refresh is left before the next vblank; one that comes later than
+    /// that (a heavy scene late twice in a row, or the title's clock drifting
+    /// from a faster display) goes in the middle of the next refresh, and
+    /// the frame after k refreshes after that.
     #[test]
     fn a_frame_just_too_late_goes_one_refresh_later() {
         let (base, p) = (Instant::now(), hz(60.0));
         let mut pacer = Pacer::default();
         let shown = engaged(&mut pacer, base, p, base + Duration::from_secs(1) + ms(3.0));
-        let t = middle(base, p, shown + 2) + ms(2.0);
+        let t = middle(base, p, shown + 2) + ms(1.0);
         assert_eq!(
-            pacer.step(t, Some(FRAME), false, Some(grid(base, p, t))),
+            pacer.step(t, Some(FRAME), Some(grid(base, p, t))),
             Step::Now
         );
-        let t = t + FRAME + ms(0.5);
-        assert!(t > vblank(base, p, shown + 4) + p * 5 / 8 && t < middle(base, p, shown + 5));
+        let t = t + FRAME + ms(2.0);
+        assert!(t > middle(base, p, shown + 4) && t < vblank(base, p, shown + 5) - p / 4);
         assert_eq!(
-            pacer.step(t, Some(FRAME), false, Some(grid(base, p, t))),
-            Step::At(middle(base, p, shown + 5))
+            pacer.step(t, Some(FRAME), Some(grid(base, p, t))),
+            Step::Now
+        );
+        let t = t + FRAME + ms(2.0);
+        assert!(t > vblank(base, p, shown + 7) - p / 4 && t < middle(base, p, shown + 7));
+        assert_eq!(
+            pacer.step(t, Some(FRAME), Some(grid(base, p, t))),
+            Step::At(middle(base, p, shown + 7))
         );
         assert_eq!(pacer.slips(), 1);
-        let t = middle(base, p, shown + 5) + ms(5.0);
+        let t = middle(base, p, shown + 7) + ms(5.0);
         assert_eq!(
-            pacer.step(t, Some(FRAME), false, Some(grid(base, p, t))),
-            Step::At(middle(base, p, shown + 7))
+            pacer.step(t, Some(FRAME), Some(grid(base, p, t))),
+            Step::At(middle(base, p, shown + 9))
         );
         assert!(pacer.engaged());
     }
@@ -617,13 +659,13 @@ mod tests {
         let shown = engaged(&mut pacer, base, p, base + Duration::from_secs(1) + ms(3.0));
         let t = middle(base, p, shown) + ms(36.0);
         assert_eq!(
-            pacer.step(t, Some(FRAME), false, Some(grid(base, p, t))),
+            pacer.step(t, Some(FRAME), Some(grid(base, p, t))),
             Step::Now
         );
         assert!(!pacer.engaged());
         let t = t + FRAME;
         assert_eq!(
-            pacer.step(t, Some(FRAME), true, Some(grid(base, p, t))),
+            pacer.step(t, Some(FRAME), Some(grid(base, p, t))),
             Step::Now
         );
     }
@@ -637,7 +679,7 @@ mod tests {
         assert_eq!(pacer.refreshes(), 6);
         let t = middle(base, p, shown) + ms(4.0);
         assert_eq!(
-            pacer.step(t, Some(FRAME), false, Some(grid(base, p, t))),
+            pacer.step(t, Some(FRAME), Some(grid(base, p, t))),
             Step::At(middle(base, p, shown + 6))
         );
     }
@@ -651,14 +693,14 @@ mod tests {
         let shown = engaged(&mut pacer, base, p, base + Duration::from_secs(1) + ms(3.0));
         let t = middle(base, p, shown) + ms(6.0);
         let stale = grid(base, p, t - p * 9);
-        assert_eq!(pacer.step(t, Some(FRAME), true, Some(stale)), Step::Now);
+        assert_eq!(pacer.step(t, Some(FRAME), Some(stale)), Step::Now);
         assert!(!pacer.engaged());
         for i in 0..3 * ENGAGE_AFTER {
             let t = t + FRAME * i;
-            assert_eq!(pacer.step(t, Some(FRAME), true, None), Step::Now);
-            assert_eq!(pacer.step(t, None, true, Some(grid(base, p, t))), Step::Now);
+            assert_eq!(pacer.step(t, Some(FRAME), None), Step::Now);
+            assert_eq!(pacer.step(t, None, Some(grid(base, p, t))), Step::Now);
             assert_eq!(
-                pacer.step(t, Some(Duration::ZERO), true, Some(grid(base, p, t))),
+                pacer.step(t, Some(Duration::ZERO), Some(grid(base, p, t))),
                 Step::Now
             );
         }
@@ -678,10 +720,7 @@ mod tests {
             at: t - ms(1.0),
             period: p,
         };
-        assert_eq!(
-            pacer.step(t, Some(FRAME), false, Some(restarted)),
-            Step::Now
-        );
+        assert_eq!(pacer.step(t, Some(FRAME), Some(restarted)), Step::Now);
         assert!(!pacer.engaged());
     }
 
@@ -818,12 +857,13 @@ mod tests {
             while ret < s.secs {
                 let ready = ret + work(&mut rng);
                 let passed = (ready / i).floor() as i64;
-                let (arrival, ahead) = if passed > last_tick {
+                // Late for its tick: at once; else at the tick.
+                let arrival = if passed > last_tick {
                     last_tick = passed;
-                    (ready, false)
+                    ready
                 } else {
                     last_tick += 1;
-                    (last_tick as f64 * i + s.jitter * rng.unit(), true)
+                    last_tick as f64 * i + s.jitter * rng.unit()
                 };
                 // The last vblank the thread woke for by then.
                 let lateness = s.wake * rng.unit();
@@ -856,7 +896,7 @@ mod tests {
                 }
                 let was = pacer.engaged();
                 let present = if s.pacing {
-                    match pacer.step(at(arrival), Some(FRAME), ahead, Some(seen)) {
+                    match pacer.step(at(arrival), Some(FRAME), Some(seen)) {
                         Step::Now => arrival,
                         Step::At(x) => back(x).max(arrival) + s.jitter * rng.unit(),
                     }
@@ -917,6 +957,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A1: a scene at 33.5 ms a frame (29.85 a second: the title's clock
+    /// falls behind) presents exactly as before.
+    #[test]
+    fn a_scene_a_little_slower_than_the_interval_never_waits() {
+        for &phase in &PHASES[..4] {
+            let paced = run(&sim(true, 60.0, phase, 60.0), |_| 0.0335);
+            assert_eq!(
+                (paced.engages, paced.slow_waited),
+                (0, 0),
+                "phase {phase}: {paced:?}"
+            );
+        }
+    }
+
+    /// S1, the video after the title screen: a heavy scene that keeps up
+    /// (31.3 to 34.3 ms of work a frame, late on some ticks) is paced and
+    /// stays off the vblank. Only a frame late twice in a row by more than
+    /// its refresh allows is shown for 3 refreshes: at most 10 a minute, and
+    /// five times fewer than without pacing.
+    #[test]
+    fn a_heavy_scene_that_keeps_up_is_paced() {
+        let work = |r: &mut simulated::Rng| 0.0313 + 0.003 * r.unit();
+        let (mut paced, mut before) = (0, 0);
+        for hertz in [60.0, 59.94] {
+            for &phase in &PHASES {
+                let phase = phase * 60.0 / hertz;
+                let o = run(&sim(true, hertz, phase, 60.0), work);
+                assert!(
+                    o.engages >= 1 && o.near_vblank == 0 && o.not_shown_for(2) <= 10,
+                    "{hertz} Hz phase {phase}: {o:?}"
+                );
+                paced += o.not_shown_for(2);
+                before += run(&sim(false, hertz, phase, 60.0), work).not_shown_for(2);
+            }
+        }
+        assert!(paced * 5 < before, "paced {paced}, unpaced {before}");
     }
 
     /// S2/A1: the world (45 to 60 ms, 53 ms, and a mix of 20 and 45 ms)
