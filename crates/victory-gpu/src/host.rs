@@ -9175,6 +9175,10 @@ struct Presenter {
     /// The display the window is on, and when that was last read.
     display: Option<Display>,
     display_read: Option<std::time::Instant>,
+    /// The frame clock's waits ahead of it and behind it, at the last present.
+    waits: (u64, u64),
+    /// Slips logged so far, and when the last line about them was.
+    slips_said: (u64, Option<std::time::Instant>),
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
 }
@@ -9228,7 +9232,8 @@ impl Presenter {
             use crate::vblank::refreshes_per_frame;
             let hertz = display.as_ref().map_or(0, |d| d.hertz);
             let period = crate::vblank::period_of(hertz);
-            self.pacer.display(period);
+            self.pacer.let_go();
+            crate::vblank::watch(display.as_ref().map(|d| d.output.clone()), period);
             let name = display.as_ref().map(|d| {
                 let end = d.name.iter().position(|&c| c == 0).unwrap_or(d.name.len());
                 String::from_utf16_lossy(&d.name[..end])
@@ -9254,56 +9259,47 @@ impl Presenter {
 /// for the moment this one is due.
 fn pace(p: &mut Presenter) {
     use crate::vblank::{Step, sleep_until};
-    use std::time::Instant;
+    use std::time::{Duration, Instant};
     if !crate::vblank::on() {
         p.pacer.let_go();
         return;
     }
     p.watch_display();
+    // Ahead of the frame clock: its waits since the last present slept.
+    let waits = crate::frame::waits();
+    let ahead = waits.0 > p.waits.0 && waits.1 == p.waits.1;
+    p.waits = waits;
+    let seen = crate::vblank::seen();
     let was = p.pacer.engaged();
     let _waiting = crate::timeline::span("the wait for the display's refresh");
     let interval = crate::frame::interval();
-    let at = match p.pacer.step(Instant::now(), interval) {
-        Step::Now => None,
-        Step::At(at) => Some(at),
-        Step::Vblank { wake } => {
-            if let Some(wake) = wake {
-                sleep_until(wake);
-            }
-            // SAFETY: the output of our window, kept alive by the display.
-            let waited = p
-                .display
-                .as_ref()
-                .map(|d| unsafe { d.output.WaitForVBlank() });
-            match waited {
-                Some(Ok(())) => Some(p.pacer.vblank(Instant::now())),
-                failed => {
-                    static SAID: std::sync::atomic::AtomicBool =
-                        std::sync::atomic::AtomicBool::new(false);
-                    if let Some(Err(e)) = failed
-                        && !SAID.swap(true, Ordering::Relaxed)
-                    {
-                        tracing::warn!(error = %e, "no wait for the display's vblank: frames go as they come");
-                    }
-                    p.pacer.let_go();
-                    None
-                }
-            }
-        }
-    };
-    if let Some(at) = at {
+    if let Step::At(at) = p.pacer.step(Instant::now(), interval, ahead, seen) {
         sleep_until(at);
     }
+    let period_ms = seen.map_or(0.0, |s| s.period.as_secs_f64() * 1e3);
     match (was, p.pacer.engaged()) {
         (false, true) => tracing::info!(
             refreshes = p.pacer.refreshes(),
-            period_ms = p.pacer.period().map_or(0.0, |d| d.as_secs_f64() * 1e3),
+            period_ms,
             "presents put on the display's refresh: each frame is shown for this many refreshes"
         ),
         (true, false) => tracing::info!(
-            "presents go as they come again: a frame missed its refresh, or the interval changed"
+            "presents go as they come again: a frame took longer than the interval, or the \
+             interval, the display or its vblanks changed"
         ),
         _ => {}
+    }
+    // The title's clock and the display drift apart: a line every 5 s at most.
+    let (said, line) = p.slips_said;
+    let slips = p.pacer.slips();
+    if slips > said && line.is_none_or(|line| line.elapsed() >= Duration::from_secs(5)) {
+        tracing::info!(
+            frames = slips - said,
+            period_ms,
+            "frames that went one refresh late to stay on the display's refresh (the title's clock \
+             and the display drift apart)"
+        );
+        p.slips_said = (slips, Some(Instant::now()));
     }
 }
 
@@ -10068,6 +10064,8 @@ impl Host {
                 pacer: crate::vblank::Pacer::default(),
                 display: None,
                 display_read: None,
+                waits: crate::frame::waits(),
+                slips_said: (0, None),
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })
