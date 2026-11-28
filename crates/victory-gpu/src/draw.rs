@@ -1318,9 +1318,14 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
 /// (`crate::list` `with_state`), which the submitting thread takes only for
 /// lists the title has closed and submitted, that nothing records into.
 fn floor_stall() {
-    crate::pace::floor_stall(|| {
-        crate::shadow::made_here().wrapping_add(crate::resource::hosted_here())
-    });
+    crate::pace::floor_stall(production_mark);
+}
+
+/// The calling thread's production mark for the emergency floor: the bytes
+/// it took for new copies of title memory plus the host textures it made.
+/// Both only grow, so the mark moves whenever the thread makes either.
+fn production_mark() -> u64 {
+    crate::shadow::made_here().wrapping_add(crate::resource::hosted_here())
 }
 
 macro_rules! once {
@@ -5283,6 +5288,50 @@ mod tests {
         assert_eq!(crate::pace::floor_asks(), asked + 4, "mesh dispatch");
         assert!(!state.execute_indirect(host, (0, 16, 1), 0x1000, None));
         assert_eq!(crate::pace::floor_asks(), asked + 5, "indirect execution");
+    }
+
+    /// The production mark the emergency floor reads moves by the bytes of
+    /// a new copy of title memory the thread makes, and by one for a new
+    /// host texture it makes.
+    #[test]
+    fn the_production_mark_moves_with_a_new_copy_and_a_new_host_texture() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        if crate::host::host().is_none() {
+            return;
+        }
+        // SAFETY: plain allocations of our own, never given back.
+        let ours = |len: u64, more: u32| unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                len as usize,
+                MEM_RESERVE | MEM_COMMIT | more,
+                PAGE_READWRITE,
+            ) as u64
+        };
+        // A title buffer of 1 MiB in write-watched memory (0x20_0000), as
+        // the copies' own tests make one.
+        const LEN: u64 = 1 << 20;
+        let at = ours(LEN, 0x20_0000);
+        let (mark, copied) = (super::production_mark(), crate::shadow::made_here());
+        crate::shadow::register(0x7e10_0001, at, LEN);
+        let copy = crate::shadow::find(at, 64);
+        crate::shadow::unregister(0x7e10_0001, at);
+        assert!(copy.is_some(), "no copy");
+        let took = crate::shadow::made_here().wrapping_sub(copied);
+        assert!(took > 0, "the copy took nothing");
+        assert_eq!(super::production_mark().wrapping_sub(mark), took);
+        // 256x256 BC7, nine levels: its host texture is made at its first use.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap();
+        let mark = super::production_mark();
+        let texture = crate::resource::texture_at(ours(whole, 0), &desc).unwrap();
+        assert!(
+            crate::resource::host_copy(texture).is_some(),
+            "no host texture"
+        );
+        assert_eq!(super::production_mark().wrapping_sub(mark), 1);
     }
 }
 

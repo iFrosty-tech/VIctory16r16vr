@@ -157,7 +157,13 @@ because no lock of ours is held at a draw's start but the title list's own,
 which no other thread waits for while the list records; where copies and
 host textures are made, our locks are held. A lock the title holds while it
 records is held that much longer. While a place loads in Floor, a recording
-thread can run at half speed. Outside Floor, a draw only looks at the band.
+thread can run at half speed. The seconds are the clock's own, so across a
+second's boundary a thread can be held up to about 1 s: 500 ms at the end of
+one second and 500 ms at the start of the next. With `VICTORY_THIN=1` the
+title's list calls only write down their arguments and threads of ours run
+the draws, so the stall holds those threads instead of the title's, and a
+submission waits in its line until they have run its lists. Outside Floor,
+a draw only looks at the band; the switch is read in Floor only.
 `VICTORY_PACE_FLOOR=0` turns this off; so does `VICTORY_PACE=0`. The first
 stall logs a `memory, pace: the floor band stalls` line (below).
 

@@ -523,30 +523,32 @@ thread_local! {
 /// texture since its last draw in Floor (`made`: its production mark, which
 /// only grows), the thread sleeps in steps of 5 ms until the band leaves
 /// Floor: at most 20 ms for the draw and 500 ms in a second. Then the draw
-/// goes on as before; nothing is refused or skipped. In any other band,
-/// before the first sample, and with `VICTORY_PACE_FLOOR=0` or
-/// `VICTORY_PACE=0` ([`brake`]): one look at the band, no clock and no
-/// sleep. The milliseconds slept.
+/// goes on as before; nothing is refused or skipped. The band is the one
+/// [`brake`] gives for `VICTORY_PACE_FLOOR`, read in the other order: the
+/// band first ([`floor_band`]), its switch in Floor only. So in any other
+/// band, and before the first sample, a draw costs [`pacing`] and one atomic
+/// load; with `VICTORY_PACE=0` or on a larger PC, [`pacing`] alone; with
+/// `VICTORY_PACE_FLOOR=0`, the switch too, in Floor only. The milliseconds
+/// slept. With `VICTORY_THIN=1` the draws run on threads of ours
+/// (`crate::list` `thin`), and those are the ones that stall.
 pub(crate) fn floor_stall(made: impl FnOnce() -> u64) -> u64 {
     #[cfg(test)]
     FLOOR_ASKED.with(|asked| asked.set(asked.get() + 1));
-    let band = brake(FLOOR_SWITCH);
-    if band != Some(Band::Floor) {
-        return 0;
-    }
-    let slept = FLOOR_BUDGET.with(|budget| {
-        let mut kept = budget.get();
-        let slept = floor_stall_with(
-            &mut kept,
-            band,
-            made(),
-            || brake(FLOOR_SWITCH),
-            crate::host::now_ms,
-            |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
-        );
-        budget.set(kept);
-        slept
-    });
+    let slept = floor_stall_from(
+        floor_band,
+        brake_on,
+        made,
+        |stall| {
+            FLOOR_BUDGET.with(|budget| {
+                let mut kept = budget.get();
+                let slept = stall(&mut kept);
+                budget.set(kept);
+                slept
+            })
+        },
+        crate::host::now_ms,
+        std::thread::sleep,
+    );
     static SAID: AtomicBool = AtomicBool::new(false);
     if slept > 0 && !SAID.load(Ordering::Relaxed) && !SAID.swap(true, Ordering::Relaxed) {
         tracing::info!(
@@ -555,6 +557,51 @@ pub(crate) fn floor_stall(made: impl FnOnce() -> u64) -> u64 {
         );
     }
     slept
+}
+
+/// The process band for the emergency floor, its switch not asked: as
+/// [`brake`] gives it, where pacing and once the thread has sampled, `None`
+/// elsewhere. Once sampled, [`pacing`] and one atomic load, with no string
+/// compared; before that it makes sure the thread is started, as
+/// [`sampled`] does.
+fn floor_band() -> Option<Band> {
+    if !pacing() {
+        return None;
+    }
+    let band = Band::from_bits(BAND.load(Ordering::Relaxed));
+    if band.is_none() {
+        start();
+    }
+    band
+}
+
+/// [`floor_stall`] with what it reads and does given:
+/// - `band`: the band ([`floor_band`]), at the draw's start and between steps;
+/// - `switch`: whether a brake's switch is on, by name ([`brake_on`]), asked
+///   for [`FLOOR_SWITCH`] in Floor only;
+/// - `made`: the thread's production mark, asked in Floor with the switch on;
+/// - `budget`: runs the stall on the thread's [`FloorBudget`];
+/// - `now`: the clock, in milliseconds; `sleep`: a sleep.
+///
+/// Outside Floor: one look at the band and nothing else.
+fn floor_stall_from(
+    mut band: impl FnMut() -> Option<Band>,
+    switch: impl FnOnce(&str) -> bool,
+    made: impl FnOnce() -> u64,
+    budget: impl FnOnce(&mut dyn FnMut(&mut FloorBudget) -> u64) -> u64,
+    mut now: impl FnMut() -> u64,
+    mut sleep: impl FnMut(std::time::Duration),
+) -> u64 {
+    let first = band();
+    if first != Some(Band::Floor) || !switch(FLOOR_SWITCH) {
+        return 0;
+    }
+    let made = made();
+    budget(&mut |kept| {
+        floor_stall_with(kept, first, made, &mut band, &mut now, |ms| {
+            sleep(std::time::Duration::from_millis(ms));
+        })
+    })
 }
 
 /// [`floor_stall`] for the band at the draw's start (`band`), the thread's
@@ -612,14 +659,15 @@ pub(crate) fn floor_asks() -> u32 {
 mod tests {
     use super::{
         Band, FLOOR_SWITCH, FloorBudget, GIB, Pace, SPAWNS, Sample, band, brake, brake_for,
-        floor_stall_with, floor_wait, off, pace_band, pacing, pacing_from, read_once, sampled,
-        shared_band, shared_band_for,
+        floor_stall_from, floor_stall_with, floor_wait, off, pace_band, pacing, pacing_from,
+        read_once, sampled, shared_band, shared_band_for,
     };
     use crate::host::{RamBand, ram_band};
     use std::cell::Cell;
     use std::ffi::{OsStr, OsString};
     use std::sync::OnceLock;
     use std::sync::atomic::Ordering;
+    use std::time::Duration;
 
     const M: u64 = 1024 * 1024;
 
@@ -1324,5 +1372,84 @@ mod tests {
             None
         );
         assert_eq!(brake_for(true, switch("1"), floor), Some(Band::Floor));
+    }
+
+    /// Outside Floor, a draw only looks at the band: the switch is not read
+    /// (no string compared), nor the production mark, the budget, the clock
+    /// or the sleep.
+    #[test]
+    fn outside_floor_a_draw_does_not_read_the_switch() {
+        for band in [None, Some(Band::Calm), Some(Band::Watch), Some(Band::High)] {
+            let slept = floor_stall_from(
+                || band,
+                |_| panic!("switch read"),
+                || panic!("mark read"),
+                |_| panic!("budget used"),
+                || panic!("clock read"),
+                |_| panic!("slept"),
+            );
+            assert_eq!(slept, 0, "{band:?}");
+        }
+    }
+
+    /// `floor_stall_from` from a thread whose mark is `made`, on `budget`,
+    /// with the switch `switch` gives for each name asked, the bands
+    /// `bands` gives at each look, and a clock at 7000 ms that each sleep
+    /// moves on: the milliseconds slept, the names asked and the sleeps.
+    fn stall_from(
+        budget: &mut FloorBudget,
+        made: u64,
+        switch: impl Fn(&str) -> bool,
+        bands: impl FnMut() -> Option<Band>,
+    ) -> (u64, Vec<String>, Vec<Duration>) {
+        let now = Cell::new(7000);
+        let names = std::cell::RefCell::new(Vec::new());
+        let sleeps = std::cell::RefCell::new(Vec::new());
+        let slept = floor_stall_from(
+            bands,
+            |name| {
+                names.borrow_mut().push(name.to_owned());
+                switch(name)
+            },
+            || made,
+            |stall| stall(budget),
+            || now.get(),
+            |d| {
+                sleeps.borrow_mut().push(d);
+                now.set(now.get() + d.as_millis() as u64);
+            },
+        );
+        (slept, names.into_inner(), sleeps.into_inner())
+    }
+
+    /// In Floor the stall asks its own switch, `VICTORY_PACE_FLOOR`, and
+    /// does nothing more when it is off.
+    #[test]
+    fn the_floor_asks_its_own_switch() {
+        let floor = || Some(Band::Floor);
+        let ours = |name: &str| name == "VICTORY_PACE_FLOOR";
+        let mut budget = FloorBudget::NEW;
+        let (slept, names, _) = stall_from(&mut budget, 1, ours, floor);
+        assert_eq!((slept, names), (20, vec!["VICTORY_PACE_FLOOR".to_owned()]));
+        let mut budget = FloorBudget::NEW;
+        let (slept, names, sleeps) = stall_from(&mut budget, 1, |_| false, floor);
+        assert_eq!((slept, sleeps, budget), (0, vec![], FloorBudget::NEW));
+        assert_eq!(names, ["VICTORY_PACE_FLOOR"]);
+    }
+
+    /// The stall looks at the band again between its steps, stops when the
+    /// band has left Floor, sleeps 5 milliseconds a step and spends the
+    /// thread's budget.
+    #[test]
+    fn the_floor_looks_at_the_band_between_steps_of_5_ms() {
+        let on = |_: &str| true;
+        let mut budget = FloorBudget::NEW;
+        let mut bands = [Band::Floor, Band::Floor, Band::High].into_iter();
+        let (slept, _, sleeps) = stall_from(&mut budget, 1, on, || bands.next());
+        assert_eq!((slept, sleeps), (10, vec![Duration::from_millis(5); 2]));
+        assert_eq!((budget.second, budget.spent, budget.seen), (7, 10, 1));
+        let (slept, _, sleeps) = stall_from(&mut budget, 2, on, || Some(Band::Floor));
+        assert_eq!((slept, sleeps), (20, vec![Duration::from_millis(5); 4]));
+        assert_eq!(budget.spent, 30);
     }
 }
