@@ -579,12 +579,13 @@ mod tests {
 
     /// Once in High, the trend holds it while the projection is under
     /// 2.5 GiB (A18), so a projection hovering around 2 GiB no longer flaps
-    /// between High and Watch (runs 14 and 15): free RAM steady at 2.2 GiB,
-    /// whose level is Watch, keeps High for a whole second.
+    /// between High and Watch (runs 14 and 15, whose projections reached
+    /// 2,455 MiB): free RAM steady at 2,559 MiB, just under 2.5 GiB, whose
+    /// level is Watch, keeps High for a whole second.
     #[test]
     fn high_by_the_trend_holds_while_the_projection_is_under_2_5_gib() {
         let mut pace = high_by_the_trend();
-        let held = feed(&mut pace, 100, 20 * GIB, &[2200 * M; 20]);
+        let held = feed(&mut pace, 100, 20 * GIB, &[2559 * M; 20]);
         assert!(held.iter().all(|&b| b == Band::High), "{held:?}");
     }
 

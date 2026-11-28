@@ -676,8 +676,18 @@ fn heap_pass_budget() -> (Option<u64>, Option<crate::host::RamBand>) {
         asked.as_deref(),
         crate::residency::limited_host_ram(),
         pass_band,
-        || crate::pace::brake("VICTORY_PACE_HEAP_PASS") == Some(crate::pace::Band::Floor),
+        || heap_pass_floor(crate::pace::brake(HEAP_PASS_FLOOR_SWITCH)),
     )
+}
+
+/// The switch of T17.6's brake: no new heap pass copies in the Floor band.
+const HEAP_PASS_FLOOR_SWITCH: &str = "VICTORY_PACE_HEAP_PASS";
+
+/// Whether T17.6's brake acts: the band `pace::brake` gave for
+/// [`HEAP_PASS_FLOOR_SWITCH`] is Floor. No band (not pacing, the switch at
+/// `0`, or before the first sample), Calm, Watch and High do not.
+fn heap_pass_floor(band: Option<crate::pace::Band>) -> bool {
+    band == Some(crate::pace::Band::Floor)
 }
 
 /// [`pass_budget_for`], and the RAM band that chose the budget if one did.
@@ -937,6 +947,18 @@ mod heap_pass_budget_tests {
         );
         let slots = [(1, false, MIB), (2, true, 0), (3, false, MIB)];
         assert_eq!(pass(Some(0), &slots, Vec::new()), (vec![2], vec![1, 3]));
+    }
+
+    /// T17.6's brake reads its own switch, `VICTORY_PACE_HEAP_PASS`, and acts
+    /// on Floor alone.
+    #[test]
+    fn the_heap_pass_floor_brake_reads_its_switch_and_acts_on_floor_alone() {
+        use crate::pace::Band;
+        assert_eq!(super::HEAP_PASS_FLOOR_SWITCH, "VICTORY_PACE_HEAP_PASS");
+        assert!(super::heap_pass_floor(Some(Band::Floor)));
+        for band in [None, Some(Band::Calm), Some(Band::Watch), Some(Band::High)] {
+            assert!(!super::heap_pass_floor(band), "{band:?}");
+        }
     }
 
     /// Out of Floor, with T17.6's brake off, the budget is the band's as
