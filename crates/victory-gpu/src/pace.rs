@@ -538,14 +538,7 @@ pub(crate) fn floor_stall(made: impl FnOnce() -> u64) -> u64 {
         floor_band,
         brake_on,
         made,
-        |stall| {
-            FLOOR_BUDGET.with(|budget| {
-                let mut kept = budget.get();
-                let slept = stall(&mut kept);
-                budget.set(kept);
-                slept
-            })
-        },
+        on_thread_budget,
         crate::host::now_ms,
         std::thread::sleep,
     );
@@ -565,14 +558,40 @@ pub(crate) fn floor_stall(made: impl FnOnce() -> u64) -> u64 {
 /// compared; before that it makes sure the thread is started, as
 /// [`sampled`] does.
 fn floor_band() -> Option<Band> {
-    if !pacing() {
+    floor_band_for(
+        pacing(),
+        || Band::from_bits(BAND.load(Ordering::Relaxed)),
+        start,
+    )
+}
+
+/// [`floor_band`] for whether pacing (`pacing`), the band as stored (`load`,
+/// asked only where pacing) and the thread's start (`start`, called only
+/// while the band is unsampled).
+fn floor_band_for(
+    pacing: bool,
+    load: impl FnOnce() -> Option<Band>,
+    start: impl FnOnce(),
+) -> Option<Band> {
+    if !pacing {
         return None;
     }
-    let band = Band::from_bits(BAND.load(Ordering::Relaxed));
+    let band = load();
     if band.is_none() {
         start();
     }
     band
+}
+
+/// Runs `stall` on this thread's [`FloorBudget`] and keeps what it changed,
+/// so the budget lasts from one draw to the next on the thread.
+fn on_thread_budget(stall: &mut dyn FnMut(&mut FloorBudget) -> u64) -> u64 {
+    FLOOR_BUDGET.with(|budget| {
+        let mut kept = budget.get();
+        let slept = stall(&mut kept);
+        budget.set(kept);
+        slept
+    })
 }
 
 /// [`floor_stall`] with what it reads and does given:
@@ -659,8 +678,8 @@ pub(crate) fn floor_asks() -> u32 {
 mod tests {
     use super::{
         Band, FLOOR_SWITCH, FloorBudget, GIB, Pace, SPAWNS, Sample, band, brake, brake_for,
-        floor_stall_from, floor_stall_with, floor_wait, off, pace_band, pacing, pacing_from,
-        read_once, sampled, shared_band, shared_band_for,
+        floor_band_for, floor_stall_from, floor_stall_with, floor_wait, off, on_thread_budget,
+        pace_band, pacing, pacing_from, read_once, sampled, shared_band, shared_band_for,
     };
     use crate::host::{RamBand, ram_band};
     use std::cell::Cell;
@@ -1420,6 +1439,49 @@ mod tests {
             },
         );
         (slept, names.into_inner(), sleeps.into_inner())
+    }
+
+    /// The floor's band is kept only where pacing: elsewhere it neither loads
+    /// the band nor starts the thread, so no draw stalls there. Where pacing
+    /// it gives the loaded band and starts the thread while unsampled.
+    #[test]
+    fn the_floor_band_is_kept_only_where_pacing() {
+        let loaded = || -> Option<Band> { panic!("band loaded") };
+        let started = || panic!("thread started");
+        assert_eq!(floor_band_for(false, loaded, started), None);
+        assert_eq!(
+            floor_band_for(true, || Some(Band::Floor), started),
+            Some(Band::Floor)
+        );
+        let starts = Cell::new(0);
+        let none = floor_band_for(true, || None, || starts.set(starts.get() + 1));
+        assert_eq!((none, starts.get()), (None, 1));
+    }
+
+    /// The stall's budget is the thread's own and lasts from one draw to the
+    /// next, so the 500 ms a second and the production mark hold across
+    /// draws; another thread starts from nothing.
+    #[test]
+    fn the_floor_budget_lasts_from_draw_to_draw_on_its_thread() {
+        let first = std::thread::spawn(|| {
+            let seen = on_thread_budget(&mut |kept| {
+                assert_eq!(*kept, FloorBudget::NEW);
+                *kept = FloorBudget {
+                    second: 7,
+                    spent: 20,
+                    seen: 3,
+                };
+                20
+            });
+            let next = on_thread_budget(&mut |kept| {
+                assert_eq!((kept.second, kept.spent, kept.seen), (7, 20, 3));
+                0
+            });
+            (seen, next)
+        });
+        assert_eq!(first.join().unwrap(), (20, 0));
+        let other = std::thread::spawn(|| on_thread_budget(&mut |kept| kept.spent));
+        assert_eq!(other.join().unwrap(), 0);
     }
 
     /// In Floor the stall asks its own switch, `VICTORY_PACE_FLOOR`, and
