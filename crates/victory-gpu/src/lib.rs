@@ -57,6 +57,8 @@ pub mod port_descriptors;
 mod land;
 pub mod list;
 pub mod object;
+#[cfg(windows)]
+mod pace;
 pub mod pipeline;
 #[cfg(windows)]
 mod picked;

@@ -708,11 +708,29 @@ fn pass_budget_for(
     }
 }
 
-/// The RAM band for the heap pass's budget, sampled at each pass that asks
-/// (once a frame at most), by the rule the sweep of idle windows uses
+/// The RAM band for the heap pass's budget ([`pass_band_from`]): where
+/// T17.3 paces, the process band (`crate::pace`), sampled every 50 ms
+/// rather than once a pass, which is up to some 2 s apart while a place
+/// loads, Floor counted as High; elsewhere, and until the process band's
+/// first sample, the pass's own ([`own_pass_band`]).
+fn pass_band() -> crate::host::RamBand {
+    pass_band_from(crate::pace::shared_band(), own_pass_band)
+}
+
+/// The process band where there is one (`shared`), else the pass's own
+/// sample (`own`, taken only then).
+fn pass_band_from(
+    shared: Option<crate::host::RamBand>,
+    own: impl FnOnce() -> crate::host::RamBand,
+) -> crate::host::RamBand {
+    shared.unwrap_or_else(own)
+}
+
+/// The heap pass's own RAM band, sampled at each pass that asks (once a
+/// frame at most), by the rule the sweep of idle windows uses
 /// (`crate::host::ram_band`); kept from pass to pass for its watermarks. A
 /// sample that fails keeps the band it had.
-fn pass_band() -> crate::host::RamBand {
+fn own_pass_band() -> crate::host::RamBand {
     static BAND: std::sync::Mutex<crate::host::RamBand> =
         std::sync::Mutex::new(crate::host::RamBand::Calm);
     let mut band = BAND.lock().unwrap_or_else(|e| e.into_inner());
@@ -865,6 +883,46 @@ mod heap_pass_budget_tests {
                 );
             }
         }
+    }
+
+    /// The process band's Floor counts as High for the pass's budget:
+    /// 32 MiB; a set `VICTORY_HEAP_PASS_MB` still wins.
+    #[test]
+    fn the_floor_band_counts_as_high_for_the_heap_pass_budget() {
+        let floor = || {
+            crate::pace::shared_band_for(true, || Some(crate::pace::Band::Floor))
+                .expect("a band where pacing")
+        };
+        assert_eq!(pass_budget_for(None, true, floor), Some(32 * MIB));
+        assert_eq!(pass_budget_for(Some("64"), true, floor), Some(64 * MIB));
+        assert_eq!(pass_budget_for(Some("0"), true, floor), None);
+        assert_eq!(pass_budget_for(None, false, floor), None);
+    }
+
+    /// The heap pass takes the process band where there is one, without a
+    /// sample of its own, and its own sample where there is none
+    /// (`VICTORY_PACE=0`, a PC with more RAM, or before the first sample).
+    #[test]
+    fn the_heap_pass_takes_the_shared_band_or_its_own_sample() {
+        use crate::host::RamBand;
+        for band in [RamBand::Calm, RamBand::Watch, RamBand::High] {
+            assert_eq!(
+                super::pass_band_from(Some(band), || panic!("own sample taken")),
+                band
+            );
+            assert_eq!(super::pass_band_from(None, || band), band);
+        }
+    }
+
+    /// The heap pass asks for the process band at each pass; where T17.3
+    /// does not pace (`VICTORY_PACE=0`, or a PC with more RAM) no thread of
+    /// `pace` starts, and where it paces that thread runs.
+    #[test]
+    fn the_heap_pass_samples_its_own_band_where_not_pacing() {
+        let asked = crate::pace::shared_band_asks();
+        let _ = super::pass_band();
+        assert_eq!(crate::pace::shared_band_asks(), asked + 1);
+        assert_eq!(crate::pace::sampler_started(), crate::pace::pacing());
     }
 
     /// One pass over `slots` (slot, whether its copy is there, the bytes a

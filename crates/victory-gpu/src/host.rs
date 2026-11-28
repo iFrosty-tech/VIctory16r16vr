@@ -1089,8 +1089,8 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
-/// The host GPU if it is made already.
-#[cfg(feature = "diagnostics")]
+/// The host GPU if it is made already: never makes it, and takes no lock
+/// once it is (the `pace` thread asks it for the card's memory).
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }

@@ -61,6 +61,30 @@ go to keep the budget. While a place loads, a shader that picks such a slot
 reads zeros for a frame or a few: wrong geometry or pixels for a moment, and
 in rare cases a hang where the data steers the shader.
 `VICTORY_HEAP_PASS_MB` sets the budget (below).
+The heap pass and the sweep of idle windows read one RAM band for the
+process (`crates/victory-gpu/src/pace.rs`): a thread of ours samples free
+RAM, commit headroom, the working set and private bytes every 50 ms. Before,
+each sampled on its own: the heap pass once a pass, up to some 2 s apart
+while a place loads, and the sweep at most once a second, before a
+submission; a loading burst takes some 0.75 GB a second. The band keeps the
+levels and exit marks of the sweep's band (`crates/victory-gpu/src/host.rs`,
+`ram_band`, chained on its own output as the sweep chains it) and adds:
+
+- a trend: free RAM projected 1 s ahead from its fall over the last 200 ms;
+  under 2 GiB, High. A rise is not projected. The trend enters High only,
+  never Floor, so one large allocation never does;
+- a fourth band above High, Floor: free RAM or commit headroom under 1 GiB.
+  It goes back to High only after 500 ms with 1.5 GiB or more free and
+  2 GiB or more of headroom.
+
+Moves up are immediate; any move down waits 200 ms in the band. The heap
+pass and the sweep count Floor as High, their own rules stay, and a set
+`VICTORY_HEAP_PASS_MB` still wins; the heap pass's line names Floor
+`high`. Until the thread's first sample, they
+sample on their own. Each change logs a `memory, pace:` line (below), in
+every build. `VICTORY_PACE=0` starts no thread: each samples on its own, as
+on a larger PC, and every brake that reads this band is off.
+
 Windows of title memory outside buffers go to the card's memory with no RAM
 side, up to 2048 MiB of them, while a fifth of the card's budget is free
 (`crates/victory-gpu/src/shadow.rs`, `window_card_only`). A refresh only notes
@@ -261,7 +285,8 @@ the highest value seen for the process figures.
 | `memory, host lists: ` | Host lists by where they are, the calls they record, and those the sweep destroyed (see below). |
 | `memory, window holders: ` | What keeps windows of title memory from the sweep that lets idle ones go. Clones of a window: the heap buffer pass, buried lists (settled flights not given back yet), lists of flights still in the line, the card's plans and steps, and elsewhere (lists being recorded or queued). References to its buffer: slots of the title's heap, our dynamic slots, lists in the line, other references (retired, per-thread views). Then a recent ask. A window may have several holders. "Free to go" is what the next sweep may let go (none with `VICTORY_SWEEP=0`); "held by the heap pass and the title's slots alone" is what nothing else holds. "Left out" names what was busy and not counted. A list lets its refreshes of windows go when it lands, so buried lists hold windows only through what their shaders write, their root views and their copies done on the card. |
 | `memory by category` | The summary by category (approximate and overlapping, not a sum). |
-| `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did). Such lines for many seconds in a row mean slots read as zeros that long. |
+| `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did; the process band's Floor shows as `high`, the budget it gets). Such lines for many seconds in a row mean slots read as zeros that long. |
+| `memory, pace: the process RAM band changed` | In every build, where little RAM limits the budgets and not with `VICTORY_PACE=0`: once at the first sample (`from=unsampled`), then at each change of the process RAM band. The bands (`from`, `to`: `calm`, `watch`, `high` or `floor`), then free RAM (`free_mb`), commit headroom (`headroom_mb`), the working set (`working_mb`), private bytes (`private_mb`), the free RAM the trend projects 1 s ahead (`projected_mb`; free RAM when it does not fall) and, once the device is made, the PC's memory shared with the card in use (`shared_mb`: the in-use figure of the non-local group, as the `video memory as the system counts it` lines give it, asked at the change only). |
 | `GPU heartbeat on` | Once, when the device is made: every 100 ms a thread of ours sends a 4-byte copy and then a fence signal on a copy queue of its own, and times how long the fence takes to complete (`crates/victory-gpu/src/host/heartbeat.rs`). A heartbeat that waits is waited for, never skipped, so a stall is one long heartbeat. If its copy could not be made, the line is a warning and each heartbeat is an empty signal, which does not show a busy copy engine. |
 | `GPU heartbeat slow: ` | A heartbeat that waited 500 ms or more: one line as it passes 500 ms (`had not completed`), and one when it completes (`completed`, its full length). Each has the working set, private bytes, free RAM and commit headroom, and the card's and the shared memory in use against their budgets, at that moment. On this PC the copy takes 0.2 to 0.5 ms while the card has other work, 1.3 to 1.7 ms when it has none, and 8 to 15 ms with two other copy queues keeping the copy engine busy. So the line says the copy engine, or the system's memory manager feeding it, made a 4-byte copy wait that long: the first line's time minus the wait it gives is when the stall began, and the second says how long it lasted. |
 | `GPU heartbeat off` | The heartbeat ended: the device is gone (with how long the last heartbeat waited), or its signal could not be sent. |

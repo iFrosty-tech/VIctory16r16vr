@@ -3619,6 +3619,20 @@ fn budget_for(asked: Option<&str>, limited: bool) -> Option<u64> {
 /// of them kept.
 const LITTLE_RAM_WINDOW_BUDGET: u64 = 256 << 20;
 
+/// The idle time and the bytes of idle copies the sweep keeps
+/// ([`let_go_idle`]) in a RAM band (`band`), from the idle time the free RAM
+/// gives (`idle_ms`) and the budget (`bytes`): in Calm both as they are (no
+/// cap); in Watch at most 10 s, `bytes` kept; in High at most 2 s, half of
+/// `bytes` kept. The process band's Floor comes here as High
+/// (`crate::pace::shared_band`).
+fn window_limits(band: crate::host::RamBand, idle_ms: u64, bytes: u64) -> (u64, u64) {
+    match band {
+        crate::host::RamBand::Calm => (idle_ms, u64::MAX),
+        crate::host::RamBand::Watch => (idle_ms.min(10_000), bytes),
+        crate::host::RamBand::High => (idle_ms.min(2_000), bytes / 2),
+    }
+}
+
 /// Oldest eligible copies to remove until their unique bytes fit `keep`.
 /// Entries are `(last-used moment, bytes, unique copy identity)`, already
 /// sorted oldest first; one copy standing under several keys counts once.
@@ -3652,6 +3666,44 @@ pub(crate) const IDLE_FRAMES: u64 = 4;
 static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
     std::sync::Mutex::new(crate::host::RamBand::Calm);
 
+/// The sweep's idle time and the bytes of idle copies it keeps, now
+/// ([`let_go_idle`]): the idle time free RAM gives, with no cap; with a
+/// budget ([`window_budget`]), the limits of the band [`sweep_band_from`]
+/// picks ([`window_limits`]).
+fn sweep_limits() -> (u64, u64) {
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    let Some(bytes) = window_budget() else {
+        return (idle_ms, u64::MAX);
+    };
+    match sweep_band_from(crate::pace::shared_band(), own_sweep_band) {
+        Some(band) => window_limits(band, idle_ms, bytes),
+        None => (idle_ms, u64::MAX),
+    }
+}
+
+/// The sweep's band: the process band where T17.3 paces and has sampled
+/// (`shared`, `crate::pace`, every 50 ms, Floor counted as High); else
+/// its own sample (`own`, taken only then), as before; `None` if that
+/// sample fails.
+fn sweep_band_from(
+    shared: Option<crate::host::RamBand>,
+    own: impl FnOnce() -> Option<crate::host::RamBand>,
+) -> Option<crate::host::RamBand> {
+    shared.or_else(own)
+}
+
+/// The sweep's own band, sampled at most once a second, before a
+/// submission (`crate::host::ram_band`, kept in [`WINDOW_BAND`]); `None`
+/// if the sample fails.
+fn own_sweep_band() -> Option<crate::host::RamBand> {
+    let (working, private, free, commit, total, limit) = crate::host::ram_sample()?;
+    let mut band = WINDOW_BAND.lock().unwrap_or_else(|e| e.into_inner());
+    *band = crate::host::ram_band(*band, working, private, free, commit, total, limit);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::band_seen(crate::copystat::BandReader::WindowSweep, *band);
+    Some(*band)
+}
+
 /// Lets go of the copies of windows outside buffers that nothing names any
 /// more. They were never freed, and the world's streaming keeps asking for
 /// new ones: 648 windows (2.8 GB) when the cutscene began, 974 (4.3 GB)
@@ -3667,28 +3719,7 @@ static WINDOW_BAND: std::sync::Mutex<crate::host::RamBand> =
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
-    let budget = window_budget();
-    let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-    let mut keep = u64::MAX;
-    if let Some(bytes) = budget
-        && let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample()
-    {
-        let mut band = WINDOW_BAND.lock().unwrap_or_else(|e| e.into_inner());
-        *band = crate::host::ram_band(*band, working, private, free, commit, total, limit);
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::band_seen(crate::copystat::BandReader::WindowSweep, *band);
-        match *band {
-            crate::host::RamBand::Calm => {}
-            crate::host::RamBand::Watch => {
-                idle_ms = idle_ms.min(10_000);
-                keep = bytes;
-            }
-            crate::host::RamBand::High => {
-                idle_ms = idle_ms.min(2_000);
-                keep = bytes / 2;
-            }
-        }
-    }
+    let (idle_ms, keep) = sweep_limits();
     #[cfg(feature = "diagnostics")]
     SWEEP_IDLE_MS.store(idle_ms, Ordering::Relaxed);
     let gone: Vec<Arc<Shadow>> = {
@@ -6851,8 +6882,8 @@ pub(crate) fn exact_line(frames: f64) {
 mod window_tests {
     use super::{
         WINDOW, budget_for, cover, default_card_limits_mb, grid, holder, longest_tail,
-        resolve_card_limits, tail_of, tails_for, window_cards_for, window_mapped_most_for,
-        window_of, window_victims,
+        resolve_card_limits, sweep_band_from, sweep_limits, tail_of, tails_for, window_budget,
+        window_cards_for, window_limits, window_mapped_most_for, window_of, window_victims,
     };
 
     const MIB: u64 = 1 << 20;
@@ -7113,6 +7144,64 @@ mod window_tests {
         assert_eq!(budget_for(Some("x"), true), Some(256 * M));
         assert_eq!(budget_for(Some("0"), true), None);
         assert_eq!(budget_for(Some(" 64 "), true), Some(64 * M));
+    }
+
+    /// The sweep's limits by band, as before T17.3: Calm keeps the idle time
+    /// and caps nothing; Watch waits at most 10 s and keeps the budget; High
+    /// waits at most 2 s and keeps half of it. The process band's Floor
+    /// counts as High.
+    #[test]
+    fn the_window_sweep_counts_the_floor_band_as_high() {
+        use crate::host::RamBand;
+        let budget = 256 * MIB;
+        for (band, idle_ms, limits) in [
+            (RamBand::Calm, 30_000, (30_000, u64::MAX)),
+            (RamBand::Watch, 30_000, (10_000, budget)),
+            (RamBand::High, 30_000, (2_000, budget / 2)),
+            (RamBand::Watch, 1_000, (1_000, budget)),
+            (RamBand::High, 1_000, (1_000, budget / 2)),
+        ] {
+            assert_eq!(window_limits(band, idle_ms, budget), limits, "{band:?}");
+        }
+        let floor = crate::pace::shared_band_for(true, || Some(crate::pace::Band::Floor))
+            .expect("a band where pacing");
+        assert_eq!(window_limits(floor, 30_000, budget), (2_000, budget / 2));
+    }
+
+    /// The sweep takes the process band where there is one, without a
+    /// sample of its own, and its own sample where there is none
+    /// (`VICTORY_PACE=0`, a PC with more RAM, or before the first sample);
+    /// a failed sample gives no band (no cap), as before.
+    #[test]
+    fn the_window_sweep_takes_the_shared_band_or_its_own_sample() {
+        use crate::host::RamBand;
+        for band in [RamBand::Calm, RamBand::Watch, RamBand::High] {
+            assert_eq!(
+                sweep_band_from(Some(band), || panic!("own sample taken")),
+                Some(band)
+            );
+            assert_eq!(sweep_band_from(None, || Some(band)), Some(band));
+        }
+        assert_eq!(sweep_band_from(None, || None), None);
+    }
+
+    /// With a budget, the sweep asks for the process band at each sweep;
+    /// without one it samples nothing. Where T17.3 does not pace
+    /// (`VICTORY_PACE=0`, or a PC with more RAM) no thread of `pace`
+    /// starts.
+    #[test]
+    fn the_window_sweep_asks_for_the_shared_band_with_a_budget() {
+        let asked = crate::pace::shared_band_asks();
+        let (idle_ms, keep) = sweep_limits();
+        let budget = window_budget();
+        assert_eq!(
+            crate::pace::shared_band_asks(),
+            asked + u32::from(budget.is_some())
+        );
+        assert!(budget.is_some() || keep == u64::MAX, "{idle_ms} {keep}");
+        if !crate::pace::pacing() {
+            assert!(!crate::pace::sampler_started());
+        }
     }
 
     #[test]

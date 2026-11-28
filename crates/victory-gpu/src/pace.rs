@@ -1,0 +1,990 @@
+//! One RAM pressure band for the whole process, where little RAM limits the
+//! budgets (`residency::limited_host_ram`), kept fresh by a thread of ours.
+//!
+//! In runs 10 to 13 on a 16 GB PC the loading burst decided the device loss:
+//! private bytes rose some 0.76 GB/s (run 12: 12.8 to 25.7 GB in some 17 s)
+//! and free RAM stayed under 600 MB for 10 to 18 s. The two readers of
+//! [`crate::host::ram_band`] sampled it on their own: the heap pass once a
+//! pass, up to some 2 s apart while a place loads, and the window sweep at
+//! most once a second, before a submission only. At that rate each second
+//! of lag costs some 0.75 GB.
+//!
+//! So one thread of ours samples [`crate::host::ram_sample`] every 50 ms and
+//! keeps the band in one atomic ([`band`]). The band keeps the level rules
+//! and exit marks of `ram_band`, and adds
+//! - a trend: free RAM projected 1 s ahead from its fall over the last
+//!   200 ms; under 2 GiB, High. At 0.76 GB/s the 2 GiB level alone warns
+//!   some 2.5 s before free RAM runs out;
+//! - a fourth band above High, Floor: free RAM or commit headroom under
+//!   1 GiB. The trend never enters it, so one large allocation does not
+//!   (the user's choice). Back to High only after 500 ms with free RAM of
+//!   1.5 GiB or more and headroom of 2 GiB or more.
+//!
+//! Moves up are immediate; any move down waits 200 ms in the band. Each
+//! change logs one `memory, pace:` line with the numbers.
+//!
+//! The band is one atomic that the thread alone writes. Its readers, the
+//! title's view threads (the heap pass), its submitting thread (the window
+//! sweep) and the brakes of T17, load it with no lock, so the thread never
+//! holds one of them back, nor they it. Until the thread's first good
+//! sample there is no band: the heap pass and the window sweep sample on
+//! their own, as before, and [`brake`] gives `None`.
+//!
+//! `VICTORY_PACE=0`, or a PC with more RAM: no thread, the heap pass and the
+//! window sweep sample on their own as before, and every brake that asks
+//! [`brake`] is off.
+
+use std::ffi::{OsStr, OsString};
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use crate::host::RamBand;
+
+const MIB: u64 = 1 << 20;
+const GIB: u64 = 1 << 30;
+
+/// How often the thread samples, in milliseconds.
+const PERIOD_MS: u64 = 50;
+/// The samples before the current one that the trend looks back over: 4 of
+/// 50 ms, 200 ms.
+const TREND_SAMPLES: usize = 4;
+/// How far ahead the trend projects free RAM, in milliseconds.
+const AHEAD_MS: u64 = 1000;
+/// High below this much projected free RAM.
+const TREND_HIGH: u64 = 2 * GIB;
+/// Floor below this much free RAM or this much commit headroom; the
+/// projection never enters Floor.
+const FLOOR_FREE: u64 = GIB;
+const FLOOR_HEADROOM: u64 = GIB;
+/// Out of Floor after free RAM and headroom stayed at or above these for
+/// `FLOOR_EXIT_MS`.
+const FLOOR_EXIT_FREE: u64 = 1536 * MIB;
+const FLOOR_EXIT_HEADROOM: u64 = 2 * GIB;
+const FLOOR_EXIT_MS: u64 = 500;
+/// The least time in a band before a move down, in milliseconds.
+const DWELL_MS: u64 = 200;
+
+/// RAM pressure, lowest first: `band >= Band::High` reads "High or Floor".
+#[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
+pub(crate) enum Band {
+    Calm,
+    Watch,
+    High,
+    /// Above High: free RAM or commit headroom nearly gone.
+    Floor,
+}
+
+impl Band {
+    /// The band for a reader that knows three ([`RamBand`]: the heap pass,
+    /// the window sweep): Floor counts as High.
+    pub(crate) fn ram_band(self) -> RamBand {
+        match self {
+            Band::Calm => RamBand::Calm,
+            Band::Watch => RamBand::Watch,
+            Band::High | Band::Floor => RamBand::High,
+        }
+    }
+
+    fn of(band: RamBand) -> Self {
+        match band {
+            RamBand::Calm => Band::Calm,
+            RamBand::Watch => Band::Watch,
+            RamBand::High => Band::High,
+        }
+    }
+
+    /// Its name in the log, as the heap pass's line names its band.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Band::Calm => "calm",
+            Band::Watch => "watch",
+            Band::High => "high",
+            Band::Floor => "floor",
+        }
+    }
+
+    fn bits(self) -> u8 {
+        self as u8
+    }
+
+    fn from_bits(bits: u8) -> Option<Self> {
+        [Band::Calm, Band::Watch, Band::High, Band::Floor]
+            .into_iter()
+            .find(|band| band.bits() == bits)
+    }
+}
+
+/// One sample, in bytes, as [`crate::host::ram_sample`] gives it.
+#[derive(Clone, Copy, Debug)]
+struct Sample {
+    working: u64,
+    private: u64,
+    free: u64,
+    headroom: u64,
+    total: u64,
+    limit: u64,
+}
+
+impl Sample {
+    fn of(
+        (working, private, free, headroom, total, limit): (u64, u64, u64, u64, u64, u64),
+    ) -> Self {
+        Self {
+            working,
+            private,
+            free,
+            headroom,
+            total,
+            limit,
+        }
+    }
+}
+
+/// What [`pace_band`] keeps from one sample to the next.
+#[derive(Clone, Copy, Debug)]
+struct Pace {
+    band: Band,
+    /// When `band` was entered, in milliseconds.
+    since: u64,
+    /// The level alone, [`crate::host::ram_band`] chained on its own output
+    /// as today's two readers chain it, so its exit marks are those of the
+    /// level it is on, whatever the trend or the dwell made the band.
+    level: RamBand,
+    /// The free RAM of the samples before the current one (when, bytes),
+    /// oldest first; `None` until there were that many.
+    history: [Option<(u64, u64)>; TREND_SAMPLES],
+    /// In Floor: since when every sample was at or above its exit marks.
+    clear_since: Option<u64>,
+    /// The free RAM the last sample projected 1 s ahead, for the log.
+    projected: u64,
+}
+
+impl Pace {
+    /// Calm, as the bands of the heap pass and the window sweep begin.
+    fn new() -> Self {
+        Self {
+            band: Band::Calm,
+            since: 0,
+            level: RamBand::Calm,
+            history: [None; TREND_SAMPLES],
+            clear_since: None,
+            projected: 0,
+        }
+    }
+}
+
+/// Free RAM projected `AHEAD_MS` ahead from its fall since the oldest sample
+/// kept (`history`), to the current one (`free` at `now`).
+///
+/// Readings A14 leaves open:
+/// - free RAM that rises or holds projects to where it is, never higher: a
+///   rise is not counted on to last, so it never moves the band down sooner
+///   than the level does;
+/// - before 4 samples are kept (the first 150 ms of the thread), the trend
+///   reads over those there are: a warning as soon as the thread can give
+///   one; with one sample, there is no trend.
+fn projection(history: &[Option<(u64, u64)>; TREND_SAMPLES], now: u64, free: u64) -> u64 {
+    let Some(&(then, was)) = history.iter().flatten().next() else {
+        return free;
+    };
+    let fell = was.saturating_sub(free);
+    let took = now.saturating_sub(then);
+    if fell == 0 || took == 0 {
+        return free;
+    }
+    free.saturating_sub(fell.saturating_mul(AHEAD_MS) / took)
+}
+
+/// The band after a sample taken at `now`, in milliseconds: the highest of
+/// - the level, [`crate::host::ram_band`] chained on its own last output
+///   (`Pace::level`), with its exit marks, as today's two readers;
+/// - High while the free RAM projected 1 s ahead is under 2 GiB;
+/// - Floor while free RAM or commit headroom is under 1 GiB.
+///
+/// Moves up are immediate. A move down waits until the band has lasted
+/// 200 ms. Out of Floor it waits until every sample for 500 ms had free RAM
+/// of 1.5 GiB or more and headroom of 2 GiB or more (so Floor's entry no
+/// longer holds), and then goes to High only; lower bands take their own
+/// 200 ms from there.
+fn pace_band(pace: &mut Pace, now: u64, s: Sample) -> Band {
+    let projected = projection(&pace.history, now, s.free);
+    pace.history.rotate_left(1);
+    pace.history[TREND_SAMPLES - 1] = Some((now, s.free));
+    pace.projected = projected;
+    pace.level = crate::host::ram_band(
+        pace.level, s.working, s.private, s.free, s.headroom, s.total, s.limit,
+    );
+    let wanted = if s.free < FLOOR_FREE || s.headroom < FLOOR_HEADROOM {
+        Band::Floor
+    } else if projected < TREND_HIGH {
+        Band::High
+    } else {
+        Band::of(pace.level)
+    };
+    let clear = s.free >= FLOOR_EXIT_FREE && s.headroom >= FLOOR_EXIT_HEADROOM;
+    pace.clear_since = if pace.band == Band::Floor && clear {
+        pace.clear_since.or(Some(now))
+    } else {
+        None
+    };
+    let next = if wanted >= pace.band {
+        wanted
+    } else if pace.band == Band::Floor {
+        match pace.clear_since {
+            Some(since) if now.saturating_sub(since) >= FLOOR_EXIT_MS => Band::High,
+            _ => Band::Floor,
+        }
+    } else if now.saturating_sub(pace.since) >= DWELL_MS {
+        wanted
+    } else {
+        pace.band
+    };
+    if next != pace.band {
+        pace.band = next;
+        pace.since = now;
+        pace.clear_since = None;
+    }
+    next
+}
+
+/// The process band as [`Band::bits`]; [`UNSAMPLED`] until the thread's first
+/// good sample. Written by the thread alone.
+static BAND: AtomicU8 = AtomicU8::new(UNSAMPLED);
+const UNSAMPLED: u8 = u8::MAX;
+/// Whether the thread was started (or its start tried).
+static STARTED: AtomicBool = AtomicBool::new(false);
+/// Tests: how many sampler threads were started.
+#[cfg(test)]
+static SPAWNS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Starts the thread once. Once it is started, one relaxed load; the first
+/// caller to swap the flag starts it, and others go on at once: no lock and
+/// no wait. The thread is detached (its handle is dropped), so it never keeps
+/// a process, or a test run, from ending.
+fn start() {
+    if STARTED.load(Ordering::Relaxed) || STARTED.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(test)]
+    SPAWNS.fetch_add(1, Ordering::Relaxed);
+    let spawned = std::thread::Builder::new()
+        .name("victory pace".into())
+        .spawn(sample_forever);
+    if let Err(error) = spawned {
+        tracing::warn!(
+            %error,
+            "memory, pace: no thread to sample the RAM band; the heap pass and the window sweep sample on their own"
+        );
+    }
+}
+
+/// The thread: a sample every 50 ms; a band that changed is stored, then
+/// logged. A sample that fails keeps the band (and, before the first good
+/// one, keeps it unsampled).
+fn sample_forever() {
+    let mut pace = Pace::new();
+    loop {
+        if let Some(numbers) = crate::host::ram_sample() {
+            let sample = Sample::of(numbers);
+            let was = Band::from_bits(BAND.load(Ordering::Relaxed));
+            let band = pace_band(&mut pace, crate::host::now_ms(), sample);
+            if was != Some(band) {
+                // Relaxed: the band is the whole message; nothing else is
+                // published with it.
+                BAND.store(band.bits(), Ordering::Relaxed);
+                changed(was, band, &sample, pace.projected);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(PERIOD_MS));
+    }
+}
+
+/// The line for a change, after the band is stored: the card's memory is
+/// asked here only, at a change, so a slow answer never holds the band back.
+/// It is asked through `video_memory_groups`, which keeps no state:
+/// `video_memory` notes each answer for the frame path's line on a budget
+/// change, and an answer taken here would move when that line fires.
+fn changed(from: Option<Band>, to: Band, s: &Sample, projected: u64) {
+    let video = crate::host::made_host().and_then(|host| host.video_memory_groups());
+    tracing::info!(
+        from = from.map_or("unsampled", Band::name),
+        to = to.name(),
+        free_mb = s.free >> 20,
+        headroom_mb = s.headroom >> 20,
+        working_mb = s.working >> 20,
+        private_mb = s.private >> 20,
+        projected_mb = projected >> 20,
+        shared_mb = video.map(|[_, shared]| shared[1] >> 20),
+        "memory, pace: the process RAM band changed"
+    );
+}
+
+/// Tests: whether the thread was started.
+#[cfg(test)]
+pub(crate) fn sampler_started() -> bool {
+    STARTED.load(Ordering::Relaxed)
+}
+
+/// The band the thread last sampled, starting it at the first call; `None`
+/// before its first good sample, or if it could not start.
+fn sampled() -> Option<Band> {
+    start();
+    Band::from_bits(BAND.load(Ordering::Relaxed))
+}
+
+/// Whether the process band is kept: where little RAM limits the budgets,
+/// unless `VICTORY_PACE=0`. Read once.
+pub(crate) fn pacing() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        pacing_from(crate::residency::limited_host_ram(), |name| {
+            std::env::var_os(name)
+        })
+    })
+}
+
+/// [`pacing`] for whether little RAM limits the budgets (`limited`), with
+/// `read` giving an environment variable's value: `VICTORY_PACE` read as `0`
+/// turns pacing off.
+fn pacing_from(limited: bool, read: impl Fn(&str) -> Option<OsString>) -> bool {
+    limited && !off(read("VICTORY_PACE").as_deref())
+}
+
+/// Whether a switch that is on unless it is `0` is off: the rule of
+/// `crate::toggled!`, read here without `VICTORY_AB`.
+fn off(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| v == "0")
+}
+
+/// The process band. Where pacing ([`pacing`]) the first call starts the
+/// thread; every call then reads one atomic, with no lock and no system
+/// call. Calm until the thread's first sample, a moment after its start.
+/// Elsewhere Calm, never sampled: a caller must not act on it there,
+/// and keeps its path from before T17.3 ([`brake`] and [`shared_band`] say
+/// when).
+#[allow(dead_code)] // For the brakes of T17.4 on.
+pub(crate) fn band() -> Band {
+    if !pacing() {
+        return Band::Calm;
+    }
+    sampled().unwrap_or(Band::Calm)
+}
+
+/// The band for a brake of T17 named by its own switch
+/// (`VICTORY_PACE_PIPELINES` and the like): `Some` only where pacing, with
+/// the brake's switch not `0` (read once per name), once the thread has
+/// sampled; `None` otherwise, and the caller keeps its path from before.
+#[allow(dead_code)] // For the brakes of T17.4 on.
+pub(crate) fn brake(switch: &str) -> Option<Band> {
+    brake_for(pacing(), || brake_on(switch), sampled)
+}
+
+/// [`brake`] for whether pacing (`pacing`), whether the brake's own switch
+/// is on (`on`, asked only where pacing) and the band (`band`, asked only
+/// where both are).
+fn brake_for(
+    pacing: bool,
+    on: impl FnOnce() -> bool,
+    band: impl FnOnce() -> Option<Band>,
+) -> Option<Band> {
+    if !pacing || !on() {
+        return None;
+    }
+    band()
+}
+
+/// Whether a brake's switch is on (not `0`), read once per name.
+#[allow(dead_code)] // For the brakes of T17.4 on.
+fn brake_on(switch: &str) -> bool {
+    static READ: [OnceLock<(String, bool)>; 16] = [const { OnceLock::new() }; 16];
+    read_once(
+        &READ,
+        switch,
+        |name| !off(std::env::var_os(name).as_deref()),
+    )
+}
+
+/// `read(name)` once per name while `slots` last, then from its slot. A slot
+/// keeps the name it was first set to, so later calls read it with no lock
+/// (only callers racing to set the same slot wait, once); a call that finds
+/// a slot set to another name goes on to the next. Past the last slot, each
+/// call reads.
+fn read_once(slots: &[OnceLock<(String, bool)>], name: &str, read: impl Fn(&str) -> bool) -> bool {
+    for slot in slots {
+        let (held, on) = slot.get_or_init(|| (name.to_owned(), read(name)));
+        if held == name {
+            return *on;
+        }
+    }
+    read(name)
+}
+
+/// The band for a reader that also keeps a sample of its own (the heap
+/// pass, the window sweep): where pacing and sampled, the process band, Floor
+/// counted as High; `None` elsewhere, and the reader samples on its own as
+/// before T17.3.
+pub(crate) fn shared_band() -> Option<RamBand> {
+    #[cfg(test)]
+    SHARED_ASKED.with(|asked| asked.set(asked.get() + 1));
+    shared_band_for(pacing(), sampled)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times this thread asked [`shared_band`].
+    static SHARED_ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: how many times the calling thread asked [`shared_band`], so a
+/// reader's test sees that it asks, whatever other tests do meanwhile.
+#[cfg(test)]
+pub(crate) fn shared_band_asks() -> u32 {
+    SHARED_ASKED.with(std::cell::Cell::get)
+}
+
+/// [`shared_band`] for whether pacing (`pacing`) and the band (`band`, asked
+/// only where pacing, so the thread starts only there).
+pub(crate) fn shared_band_for(
+    pacing: bool,
+    band: impl FnOnce() -> Option<Band>,
+) -> Option<RamBand> {
+    if !pacing {
+        return None;
+    }
+    band().map(Band::ram_band)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Band, GIB, Pace, SPAWNS, Sample, band, brake, brake_for, off, pace_band, pacing,
+        pacing_from, read_once, sampled, shared_band, shared_band_for,
+    };
+    use crate::host::{RamBand, ram_band};
+    use std::cell::Cell;
+    use std::ffi::{OsStr, OsString};
+    use std::sync::OnceLock;
+    use std::sync::atomic::Ordering;
+
+    const M: u64 = 1024 * 1024;
+
+    /// A 16 GB PC with a 24 GB pagefile, mid-load: only free RAM and
+    /// headroom move the level.
+    fn sample(free: u64, headroom: u64) -> Sample {
+        Sample {
+            working: 3 * GIB,
+            private: 10 * GIB,
+            free,
+            headroom,
+            total: 16 * GIB,
+            limit: 40 * GIB,
+        }
+    }
+
+    /// Feeds `free` RAM samples 50 ms apart from `start` (ms), headroom
+    /// `headroom`, and gives each band.
+    fn feed(pace: &mut Pace, start: u64, headroom: u64, free: &[u64]) -> Vec<Band> {
+        free.iter()
+            .enumerate()
+            .map(|(i, &free)| pace_band(pace, start + 50 * i as u64, sample(free, headroom)))
+            .collect()
+    }
+
+    /// At the burst's 0.76 GB/s, the projection 1 s ahead enters High while
+    /// free RAM is still 2 GiB or more, at least half a second earlier than
+    /// the level alone (which waits for free RAM under 2 GiB).
+    #[test]
+    fn free_ram_falling_at_the_bursts_rate_enters_high_while_still_over_2_gib() {
+        let mut pace = Pace::new();
+        let mut free = 3 * GIB + GIB / 2;
+        let mut entered = None;
+        for i in 0..100 {
+            let band = pace_band(&mut pace, 1000 + 50 * i, sample(free, 20 * GIB));
+            if band >= Band::High {
+                entered = Some(free);
+                break;
+            }
+            assert_eq!(band, Band::Watch, "free {} MiB", free >> 20);
+            // 0.76 GB/s over 50 ms.
+            free -= 38_000_000;
+        }
+        let free = entered.expect("High is entered");
+        assert!(free >= 2 * GIB, "High entered at {} MiB free", free >> 20);
+        let ahead_ms = (free - 2 * GIB) * 1000 / 760_000_000;
+        assert!(ahead_ms >= 500, "only {ahead_ms} ms before the 2 GiB level");
+    }
+
+    /// Free RAM under 1 GiB or commit headroom under 1 GiB enters Floor at
+    /// once, from any band; a fall that projects free RAM under 512 MiB
+    /// enters High only (L85).
+    #[test]
+    fn free_ram_under_1_gib_enters_floor() {
+        let mut pace = Pace::new();
+        assert_eq!(
+            feed(&mut pace, 0, 20 * GIB, &[8 * GIB, 900 * M]),
+            [Band::Calm, Band::Floor]
+        );
+        let mut pace = Pace::new();
+        assert_eq!(
+            pace_band(&mut pace, 0, sample(8 * GIB, 900 * M)),
+            Band::Floor
+        );
+        // 0.8 GiB gone in 50 ms: 1.2 GiB free, nothing a second ahead. The
+        // projection enters High only (L85).
+        let mut pace = Pace::new();
+        assert_eq!(
+            feed(&mut pace, 0, 20 * GIB, &[2 * GIB, 1200 * M]),
+            [Band::Watch, Band::High]
+        );
+        // At 1 GiB and with no fall: High, not Floor.
+        let mut pace = Pace::new();
+        assert_eq!(
+            feed(&mut pace, 0, 20 * GIB, &[GIB, GIB]),
+            [Band::High, Band::High]
+        );
+    }
+
+    /// Floor goes back to High only after 500 ms of samples at or above its
+    /// exit marks (1.5 GiB free, 2 GiB of headroom); one sample below them
+    /// starts the 500 ms again. It goes to High even when the level is
+    /// Calm; Calm follows 200 ms later.
+    #[test]
+    fn floor_exits_only_after_500_ms_above_its_exit_marks() {
+        let mut pace = Pace::new();
+        assert_eq!(
+            pace_band(&mut pace, 0, sample(900 * M, 20 * GIB)),
+            Band::Floor
+        );
+        // From 50 ms at the marks: Floor through 500 ms, High at 550.
+        let clear = feed(&mut pace, 50, 2 * GIB, &[1536 * M; 11]);
+        assert!(clear[..10].iter().all(|&b| b == Band::Floor), "{clear:?}");
+        assert_eq!(clear[10], Band::High);
+
+        let mut pace = Pace::new();
+        assert_eq!(
+            pace_band(&mut pace, 0, sample(900 * M, 20 * GIB)),
+            Band::Floor
+        );
+        // Clear from 50 ms, below the marks at 300 (1.4 GiB, still out of
+        // Floor's entry), clear again from 350: High at 850, not before.
+        let mut free = vec![1600 * M; 5];
+        free.push(1400 * M);
+        free.extend([1600 * M; 11]);
+        let bands = feed(&mut pace, 50, 3 * GIB, &free);
+        assert!(bands[..16].iter().all(|&b| b == Band::Floor), "{bands:?}");
+        assert_eq!(bands[16], Band::High);
+        // Headroom under 2 GiB keeps Floor however free RAM is.
+        let mut pace = Pace::new();
+        assert_eq!(
+            pace_band(&mut pace, 0, sample(900 * M, 20 * GIB)),
+            Band::Floor
+        );
+        let held = feed(&mut pace, 50, 2 * GIB - M, &[8 * GIB; 20]);
+        assert!(held.iter().all(|&b| b == Band::Floor), "{held:?}");
+
+        // The level is Calm (8 GiB free): High first, Calm 200 ms later.
+        let mut pace = Pace::new();
+        assert_eq!(
+            pace_band(&mut pace, 0, sample(900 * M, 20 * GIB)),
+            Band::Floor
+        );
+        let down = feed(&mut pace, 50, 20 * GIB, &[8 * GIB; 16]);
+        assert!(down[..10].iter().all(|&b| b == Band::Floor), "{down:?}");
+        assert!(down[10..14].iter().all(|&b| b == Band::High), "{down:?}");
+        assert_eq!(down[14..], [Band::Calm, Band::Calm]);
+    }
+
+    /// A move down waits until the band has lasted 200 ms; a move up is
+    /// immediate.
+    #[test]
+    fn a_move_down_waits_200_ms_in_the_band() {
+        let mut pace = Pace::new();
+        // High at 0 by the level (1.9 GiB free), Watch's level from 50 ms.
+        let bands = feed(
+            &mut pace,
+            0,
+            20 * GIB,
+            &[1900 * M, 3 * GIB, 3 * GIB, 3 * GIB, 3 * GIB, 3 * GIB],
+        );
+        assert_eq!(
+            bands,
+            [
+                Band::High,
+                Band::High,
+                Band::High,
+                Band::High,
+                Band::Watch,
+                Band::Watch
+            ]
+        );
+        // Back up at once (a working set of half the RAM, free RAM still).
+        let high = Sample {
+            working: 8 * GIB,
+            ..sample(3 * GIB, 20 * GIB)
+        };
+        assert_eq!(pace_band(&mut pace, 300, high), Band::High);
+    }
+
+    /// `ram_band` chained alone over `samples`, from Calm, as today's two
+    /// readers chain it.
+    fn chained(samples: &[Sample]) -> Vec<RamBand> {
+        let mut level = RamBand::Calm;
+        samples
+            .iter()
+            .map(|s| {
+                level = ram_band(
+                    level, s.working, s.private, s.free, s.headroom, s.total, s.limit,
+                );
+                level
+            })
+            .collect()
+    }
+
+    /// The level chains on its own output, as `ram_band`'s readers do, and
+    /// keeps its exit marks: after High, free RAM of 3.9 then 5 GiB with
+    /// 4 GiB of headroom stays Watch until free RAM is 6 GiB (Watch's way
+    /// to Calm), even while the dwell held High, whose own way to Calm
+    /// (4 GiB free) is not the one the level is on.
+    #[test]
+    fn the_level_chains_on_its_own_output() {
+        let mut free = vec![1900 * M, 3900 * M];
+        free.extend([5 * GIB; 10]);
+        free.push(6 * GIB);
+        let samples: Vec<Sample> = free.iter().map(|&f| sample(f, 4 * GIB)).collect();
+        let level = chained(&samples);
+        assert_eq!(level[0], RamBand::High);
+        assert!(
+            level[1..12].iter().all(|&l| l == RamBand::Watch),
+            "{level:?}"
+        );
+        assert_eq!(level[12], RamBand::Calm);
+        let mut pace = Pace::new();
+        let bands = feed(&mut pace, 0, 4 * GIB, &free);
+        // High through the dwell (0 to 150 ms), then the level's Watch.
+        assert_eq!(bands[..4], [Band::High; 4], "{bands:?}");
+        assert!(bands[4..12].iter().all(|&b| b == Band::Watch), "{bands:?}");
+        assert_eq!(bands[12], Band::Calm, "{bands:?}");
+    }
+
+    /// One allocation of 1.2 GiB at 6 GiB free projects free RAM under
+    /// 2 GiB for 200 ms: High, never Floor, which only free RAM or headroom
+    /// under 1 GiB enter (A15 as the user chose it, L85).
+    #[test]
+    fn one_large_allocation_enters_high_but_never_floor() {
+        let mut free = vec![6 * GIB; 6];
+        free.extend([6 * GIB - 1229 * M; 20]);
+        let mut pace = Pace::new();
+        let bands = feed(&mut pace, 0, 20 * GIB, &free);
+        assert!(!bands.contains(&Band::Floor), "{bands:?}");
+        assert!(bands.contains(&Band::High), "{bands:?}");
+        assert_eq!(bands.last(), Some(&Band::Calm), "{bands:?}");
+    }
+
+    /// The burst at 0.76 GB/s from 6 GiB free: High while free RAM is
+    /// still 2 GiB or more, and Floor at the first sample under 1 GiB, not
+    /// before.
+    #[test]
+    fn the_burst_enters_high_early_and_floor_only_under_1_gib() {
+        let mut pace = Pace::new();
+        let (mut free, mut high, mut floor) = (6 * GIB, None, None);
+        let mut now = 0;
+        while free > 600 * M {
+            let band = pace_band(&mut pace, now, sample(free, 20 * GIB));
+            if band >= Band::High {
+                high.get_or_insert(free);
+            }
+            if band == Band::Floor {
+                floor.get_or_insert(free);
+            }
+            now += 50;
+            free -= 38_000_000;
+        }
+        let high = high.expect("High is entered");
+        assert!(high >= 2 * GIB, "High entered at {} MiB free", high >> 20);
+        let floor = floor.expect("Floor is entered");
+        assert!(
+            floor < GIB && floor + 38_000_000 >= GIB,
+            "Floor entered at {} MiB free",
+            floor >> 20
+        );
+    }
+
+    /// Floor's exit at its boundary: with its exit marks met from 100 ms,
+    /// Floor at 550 ms (450 ms of them), High at 600 ms (500 ms).
+    #[test]
+    fn floor_exits_at_500_ms_of_its_marks_not_before() {
+        let mut pace = Pace::new();
+        let mut free = vec![900 * M, 1200 * M];
+        free.extend([1600 * M; 11]);
+        let bands = feed(&mut pace, 0, 3 * GIB, &free);
+        // 0 to 550 ms: Floor; 600 ms: High.
+        assert!(bands[..12].iter().all(|&b| b == Band::Floor), "{bands:?}");
+        assert_eq!(bands[12], Band::High, "{bands:?}");
+    }
+
+    /// Moves up take one sample whatever raises the level: the working
+    /// set, private bytes and the headroom, not only free RAM.
+    #[test]
+    fn moves_up_take_one_sample_through_any_of_the_levels() {
+        let calm = sample(8 * GIB, 20 * GIB);
+        for (raised, want) in [
+            (
+                Sample {
+                    working: 4 * GIB,
+                    ..calm
+                },
+                Band::Watch,
+            ),
+            (
+                Sample {
+                    working: 8 * GIB,
+                    ..calm
+                },
+                Band::High,
+            ),
+            (
+                Sample {
+                    private: 28 * GIB,
+                    ..calm
+                },
+                Band::Watch,
+            ),
+            (
+                Sample {
+                    private: 32 * GIB,
+                    ..calm
+                },
+                Band::High,
+            ),
+            (
+                Sample {
+                    headroom: 1536 * M,
+                    ..calm
+                },
+                Band::Watch,
+            ),
+            (
+                Sample {
+                    headroom: 900 * M,
+                    ..calm
+                },
+                Band::Floor,
+            ),
+        ] {
+            // The very next sample after one in Calm: a move up waits no
+            // dwell.
+            let mut pace = Pace::new();
+            assert_eq!(pace_band(&mut pace, 0, calm), Band::Calm);
+            assert_eq!(pace_band(&mut pace, 50, raised), want, "{raised:?}");
+        }
+    }
+
+    /// Over a grid of flat samples (no fall, so no trend), the band settles
+    /// where `ram_band` chained alone does, Floor counted as High, and is
+    /// Floor exactly where free RAM or headroom is under 1 GiB.
+    #[test]
+    fn flat_samples_settle_where_ram_band_chained_alone_does() {
+        for free in [512 * M, 1536 * M, 3 * GIB, 5 * GIB, 7 * GIB, 12 * GIB] {
+            for headroom in [512 * M, 1536 * M, 5 * GIB / 2, 4 * GIB] {
+                for working in [2 * GIB, 5 * GIB, 9 * GIB] {
+                    for private in [10 * GIB, 30 * GIB] {
+                        let s = Sample {
+                            working,
+                            private,
+                            ..sample(free, headroom)
+                        };
+                        let samples = [s; 12];
+                        let mut pace = Pace::new();
+                        let mut band = Band::Calm;
+                        for (i, &s) in samples.iter().enumerate() {
+                            band = pace_band(&mut pace, 50 * i as u64, s);
+                        }
+                        let level = chained(&samples)[11];
+                        assert_eq!(band.ram_band(), level, "{s:?}");
+                        assert_eq!(band == Band::Floor, free < GIB || headroom < GIB, "{s:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// With free RAM holding still, the band is the level `ram_band` gives
+    /// (the samples of its tests), Floor counted as High: a headroom of
+    /// 154 MiB is High for `ram_band` and Floor here.
+    #[test]
+    fn the_level_rules_of_ram_band_hold() {
+        let cases = [
+            (
+                (
+                    3857 * M,
+                    7500 * M,
+                    15900 * M,
+                    3962 * M,
+                    32 * 1024 * M,
+                    11 * 1024 * M,
+                ),
+                Band::Calm,
+            ),
+            (
+                (
+                    3857 * M,
+                    8200 * M,
+                    15900 * M,
+                    3962 * M,
+                    32 * 1024 * M,
+                    11 * 1024 * M,
+                ),
+                Band::Watch,
+            ),
+            (
+                (
+                    4452 * M,
+                    10191 * M,
+                    16047 * M,
+                    154 * M,
+                    32 * 1024 * M,
+                    11 * 1024 * M,
+                ),
+                Band::Floor,
+            ),
+        ];
+        for (numbers, want) in cases {
+            let mut pace = Pace::new();
+            let mut band = Band::Calm;
+            for i in 0..8 {
+                band = pace_band(&mut pace, 50 * i, Sample::of(numbers));
+            }
+            let (w, p, f, c, t, l) = numbers;
+            assert_eq!(band, want);
+            assert_eq!(band.ram_band(), ram_band(RamBand::Calm, w, p, f, c, t, l));
+        }
+        // The exit marks: from High, a sample `ram_band` keeps in Watch
+        // (1.2 GiB of headroom is not yet the 3 GiB to leave High for Calm).
+        let mut pace = Pace::new();
+        pace_band(&mut pace, 0, sample(1900 * M, 20 * GIB));
+        let bands = feed(&mut pace, 50, 2500 * M, &[16 * GIB; 6]);
+        assert_eq!(bands.last(), Some(&Band::Watch));
+    }
+
+    /// An environment where `zero` alone is set, to `0`.
+    fn zero(zero: &'static str) -> impl Fn(&str) -> Option<OsString> {
+        move |name| (name == zero).then(|| OsString::from("0"))
+    }
+
+    /// `VICTORY_PACE` read as `0` turns pacing off; any other value, none,
+    /// or another variable at `0`, leaves it to whether little RAM limits
+    /// the budgets.
+    #[test]
+    fn pacing_needs_little_ram_and_victory_pace_not_zero() {
+        assert!(!pacing_from(true, zero("VICTORY_PACE")));
+        assert!(pacing_from(true, zero("VICTORY_PACE_PIPELINES")));
+        for value in [None, Some("1"), Some(""), Some("00")] {
+            let read = |_: &str| value.map(OsString::from);
+            assert!(pacing_from(true, read), "{value:?}");
+            assert!(!pacing_from(false, read), "{value:?}");
+        }
+        assert!(off(Some(OsStr::new("0"))));
+        assert!(!off(None));
+        assert!(!off(Some(OsStr::new(""))));
+    }
+
+    /// `pacing()` reads the process's own `VICTORY_PACE` (the suite run
+    /// with `VICTORY_PACE=0` checks the off side).
+    #[test]
+    fn pacing_follows_the_environment() {
+        let zero = std::env::var_os("VICTORY_PACE").is_some_and(|v| v == "0");
+        assert_eq!(pacing(), crate::residency::limited_host_ram() && !zero);
+    }
+
+    /// A brake is off with `VICTORY_PACE=0`, with its own switch at `0`, and
+    /// where little RAM does not limit the budgets; on, it gets the band.
+    #[test]
+    fn brake_gives_none_unless_pacing_with_its_switch_on() {
+        let high = || Some(Band::High);
+        let switch = |v: Option<&'static str>| move || !off(v.map(OsStr::new));
+        let paced = pacing_from(true, |_| None);
+        assert_eq!(
+            brake_for(pacing_from(true, zero("VICTORY_PACE")), switch(None), high),
+            None
+        );
+        assert_eq!(brake_for(paced, switch(Some("0")), high), None);
+        assert_eq!(
+            brake_for(pacing_from(false, |_| None), switch(None), high),
+            None
+        );
+        assert_eq!(brake_for(paced, switch(None), high), Some(Band::High));
+        assert_eq!(brake_for(paced, switch(Some("1")), || None), None);
+        // Neither the switch nor the band is asked where not pacing.
+        assert_eq!(
+            brake_for(false, || panic!("switch read"), || panic!("band read")),
+            None
+        );
+    }
+
+    /// Each brake's switch is read once per name, and keeps its own value;
+    /// past the slots, a name is read at each call and still right.
+    #[test]
+    fn a_brakes_switch_is_read_once_per_name() {
+        let slots: [OnceLock<(String, bool)>; 2] = [const { OnceLock::new() }; 2];
+        let reads = Cell::new(0);
+        let read = |name: &str| {
+            reads.set(reads.get() + 1);
+            name != "VICTORY_PACE_OFF"
+        };
+        for _ in 0..3 {
+            assert!(read_once(&slots, "VICTORY_PACE_ON", read));
+            assert!(!read_once(&slots, "VICTORY_PACE_OFF", read));
+        }
+        assert_eq!(reads.get(), 2);
+        assert!(read_once(&slots, "VICTORY_PACE_THIRD", read));
+        assert!(read_once(&slots, "VICTORY_PACE_THIRD", read));
+        assert_eq!(reads.get(), 4);
+        assert!(!read_once(&slots, "VICTORY_PACE_OFF", read));
+        assert_eq!(reads.get(), 4);
+    }
+
+    /// Where not pacing a reader samples on its own (the band is not asked,
+    /// so no thread starts); where pacing it reads the band, Floor as High,
+    /// and samples on its own until the thread's first sample.
+    #[test]
+    fn readers_take_the_shared_band_only_where_pacing() {
+        assert_eq!(shared_band_for(false, || panic!("band read")), None);
+        assert_eq!(shared_band_for(true, || None), None);
+        for (band, want) in [
+            (Band::Calm, RamBand::Calm),
+            (Band::Watch, RamBand::Watch),
+            (Band::High, RamBand::High),
+            (Band::Floor, RamBand::High),
+        ] {
+            assert_eq!(shared_band_for(true, || Some(band)), Some(want));
+        }
+        assert!(Band::Floor > Band::High && Band::High > Band::Watch && Band::Watch > Band::Calm);
+    }
+
+    /// Where pacing, threads asking at once start one sampler thread, and a
+    /// band is known soon after; elsewhere no thread starts, and brakes and
+    /// readers get `None`.
+    #[test]
+    fn the_sampler_starts_once_where_pacing_and_never_elsewhere() {
+        let askers: Vec<_> = (0..8).map(|_| std::thread::spawn(band)).collect();
+        for asker in askers {
+            asker.join().expect("asker");
+        }
+        assert_eq!(SPAWNS.load(Ordering::Relaxed), u32::from(pacing()));
+        if pacing() {
+            let known = (0..200).any(|_| {
+                sampled().is_some() || {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    false
+                }
+            });
+            assert!(known, "no band 2 s after the start");
+            assert!(brake("VICTORY_PACE_TEST_UNSET_BRAKE").is_some());
+            assert!(shared_band().is_some());
+        } else {
+            assert_eq!(brake("VICTORY_PACE_TEST_UNSET_BRAKE"), None);
+            assert_eq!(shared_band(), None);
+            assert_eq!(band(), Band::Calm);
+        }
+    }
+}
