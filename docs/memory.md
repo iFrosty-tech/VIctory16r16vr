@@ -91,20 +91,24 @@ every build. `VICTORY_PACE=0` starts no thread: each samples on its own, as
 on a larger PC, and every brake that reads this band is off.
 
 Fewer lists fly in the band's High and Floor
-(`crates/victory-gpu/src/host.rs`, `late_most_for`): a submission sent ahead
-waits, once lists in the air reach the most, until fewer are, because each
-holds its memory until it lands. The most is 64 in High and 16 in Floor
-instead of 256, and such a wait gives up after 250 ms and lets the next
-submission go, with more lists in the air; in Calm and Watch it is 256 and
-the wait lasts until fewer fly, as before. Until the band's first sample,
-it is as before. The `submissions sent ahead per frame` line gives the most
-at that moment (`… lists in the air`), and the line after it the time spent
-waiting for it per frame. A set `VICTORY_LATE_WAIT_LISTS=<n>` wins over the
-band; the 250 ms limit still applies in High and Floor. The limit is for the
-relay's second stage (the default) only: with `VICTORY_RELAY=1`, or without
-the relay, the most follows the band too, but a submission at the most still
-waits for everything in the air, with no limit. `VICTORY_PACE_SUBMIT=0`
-keeps 256 and the wait with no limit.
+(`crates/victory-gpu/src/host.rs`, `late_most_for`, `late_wait_for`): a
+submission sent ahead waits, once lists in the air reach the most, until
+fewer are, because each holds its memory until it lands. The most is 64 in
+High and 16 in Floor instead of 256. Below 256 such a wait gives up after
+250 ms and lets the next submission go, with more lists in the air (a
+`memory, pace: a submission stopped waiting` line, below); at 256 it waits
+with no limit until fewer than 256 fly, as before, so no more lists fly than
+before and their descriptor slots do not run out sooner. In Calm and Watch
+the most is 256 and the wait lasts until fewer fly, as before. Until the
+band's first sample, it is as before. The `submissions sent ahead per frame`
+line gives the most at that moment (`… lists in the air`), and the line
+after it the time spent waiting for it per frame. A set
+`VICTORY_LATE_WAIT_LISTS=<n>` wins over the band: `n` is then both the most
+and the cap, so the wait is the one of before, with no limit, in every band.
+The 250 ms limit is for the relay's second stage (the default) only: with
+`VICTORY_RELAY=1`, or without the relay, the most follows the band too, but
+a submission at the most still waits for everything in the air, with no
+limit. `VICTORY_PACE_SUBMIT=0` keeps 256 and the wait with no limit.
 
 Windows of title memory outside buffers go to the card's memory with no RAM
 side, up to 2048 MiB of them, while a fifth of the card's budget is free
@@ -308,6 +312,7 @@ the highest value seen for the process figures.
 | `memory by category` | The summary by category (approximate and overlapping, not a sum). |
 | `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did; the process band's Floor shows as `high`, with `budget_mb=0`: no new copies in Floor, unless `VICTORY_PACE_HEAP_PASS=0`, which keeps High's budget). Such lines for many seconds in a row mean slots read as zeros that long. |
 | `memory, pace: the process RAM band changed` | In every build, where little RAM limits the budgets and not with `VICTORY_PACE=0`: once at the first sample (`from=unsampled`), then at each change of the process RAM band. The bands (`from`, `to`: `calm`, `watch`, `high` or `floor`), then free RAM (`free_mb`), commit headroom (`headroom_mb`), the working set (`working_mb`), private bytes (`private_mb`), the free RAM the trend projects 1 s ahead (`projected_mb`; free RAM when it does not fall) and, once the device is made, the PC's memory shared with the card in use (`shared_mb`: the in-use figure of the non-local group, as the `video memory as the system counts it` lines give it, asked at the change only). |
+| `memory, pace: a submission stopped waiting for fewer lists in the air after 250 ms` | In every build, where little RAM limits the budgets, in the process band's High or Floor, with the relay's second stage (not with `VICTORY_PACE_SUBMIT=0`, `VICTORY_PACE=0` or a set `VICTORY_LATE_WAIT_LISTS`): at most once a second, when a submission sent ahead stopped waiting for fewer lists in the air after 250 ms and went on (`crates/victory-gpu/src/host.rs`, `late_wait_for`). The lists in the air then (`lists`), the count it waited to go under (`most`: 64 in High, 16 in Floor) and the band (`band`). Lines every second mean the title's submissions wait up to 250 ms each, and lists pile up toward 256, where the wait has no limit again. |
 | `GPU heartbeat on` | Once, when the device is made: every 100 ms a thread of ours sends a 4-byte copy and then a fence signal on a copy queue of its own, and times how long the fence takes to complete (`crates/victory-gpu/src/host/heartbeat.rs`). A heartbeat that waits is waited for, never skipped, so a stall is one long heartbeat. If its copy could not be made, the line is a warning and each heartbeat is an empty signal, which does not show a busy copy engine. |
 | `GPU heartbeat slow: ` | A heartbeat that waited 500 ms or more: one line as it passes 500 ms (`had not completed`), and one when it completes (`completed`, its full length). Each has the working set, private bytes, free RAM and commit headroom, and the card's and the shared memory in use against their budgets, at that moment. On this PC the copy takes 0.2 to 0.5 ms while the card has other work, 1.3 to 1.7 ms when it has none, and 8 to 15 ms with two other copy queues keeping the copy engine busy. So the line says the copy engine, or the system's memory manager feeding it, made a 4-byte copy wait that long: the first line's time minus the wait it gives is when the stall began, and the second says how long it lasted. |
 | `GPU heartbeat off` | The heartbeat ended: the device is gone (with how long the last heartbeat waited), or its signal could not be sent. |
