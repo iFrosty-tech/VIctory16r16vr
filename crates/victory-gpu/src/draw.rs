@@ -719,6 +719,8 @@ fn pass_band() -> crate::host::RamBand {
     if let Some((working, private, free, commit, total, limit)) = crate::host::ram_sample() {
         *band = crate::host::ram_band(*band, working, private, free, commit, total, limit);
     }
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::band_seen(crate::copystat::BandReader::HeapPass, *band);
     *band
 }
 

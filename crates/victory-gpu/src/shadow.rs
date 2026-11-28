@@ -2920,7 +2920,8 @@ mod merge_tests {
 
 /// Host copies alive (also those only a list, a descriptor pass or a
 /// snapshot still holds) and the bytes of title memory they copy.
-static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+pub(crate) static LIVE: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 impl Drop for Shadow {
     fn drop(&mut self) {
@@ -3674,6 +3675,8 @@ pub(crate) fn let_go_idle() {
     {
         let mut band = WINDOW_BAND.lock().unwrap_or_else(|e| e.into_inner());
         *band = crate::host::ram_band(*band, working, private, free, commit, total, limit);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::band_seen(crate::copystat::BandReader::WindowSweep, *band);
         match *band {
             crate::host::RamBand::Calm => {}
             crate::host::RamBand::Watch => {
@@ -6161,9 +6164,12 @@ pub(crate) fn made_here() -> u64 {
     MADE_HERE.with(std::cell::Cell::get)
 }
 
-/// The calling thread took `bytes` for a new copy ([`made_here`]).
+/// The calling thread took `bytes` for a new copy ([`made_here`]; and in
+/// diagnostics builds, for the pressure trace, `crate::copystat::copy_made`).
 fn took(bytes: u64) {
     MADE_HERE.with(|made| made.set(made.get().wrapping_add(bytes)));
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::copy_made(bytes);
 }
 
 /// The copy [`find`] gives for a range inside a title buffer, if it was made.

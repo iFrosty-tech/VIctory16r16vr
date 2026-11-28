@@ -2336,6 +2336,8 @@ impl HostTexture {
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::host_texture_made(bytes);
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),

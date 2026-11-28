@@ -1222,6 +1222,443 @@ fn log_memory() {
     }
 }
 
+// The pressure trace: one `memory, pressure:` line every 250 ms, on a
+// thread of its own. The memory lines above come with the frame-rate line,
+// every ~5.1 s, and one was missing in each loading burst (runs 10-12): no
+// run could say which producer grew first, nor when a band changed. The
+// trace reads relaxed atomics and Windows' instant queries only, and takes
+// no lock of ours (the window holders' line takes slot locks).
+
+/// What the producers of the loading burst made, for the pressure trace:
+/// "so far" counters only grow, and the trace prints their difference over
+/// the interval; "now" counters go up and down with what is alive. Each is
+/// bumped where its producer makes its bytes. The rest of the trace's
+/// figures are counters kept for the memory lines (`host::MADE`,
+/// `host::ALIVE`, `resource::HOST_TEXTURES`, `shadow::LIVE`,
+/// `draw::HEAP_TEXTURE_BYTES`, `pipeline::making`).
+///
+/// DirectStorage: bytes of title memory its requests filled so far, and its
+/// requests running now (a worker took them and has not finished).
+static STREAM_FILLED_SO_FAR: AtomicU64 = AtomicU64::new(0);
+static STREAM_RUNNING_NOW: AtomicU64 = AtomicU64::new(0);
+/// Host pipelines the workers made so far, and those queued so far, by
+/// [`PIPELINE_KINDS`].
+static PIPELINES_MADE_SO_FAR: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static PIPELINES_QUEUED_SO_FAR: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+/// Bytes host textures were made with so far (`resource::HostTexture`).
+static HOST_TEXTURE_BYTES_SO_FAR: AtomicU64 = AtomicU64::new(0);
+/// Bytes of the PC's memory taken for new host copies of title buffers and
+/// windows so far (`shadow::took`).
+static COPY_BYTES_SO_FAR: AtomicU64 = AtomicU64::new(0);
+/// The RAM band each of its two readers chose last ([`BandReader`]): 0
+/// before it sampled one, else [`band_code`].
+static BANDS_NOW: [std::sync::atomic::AtomicU8; 2] =
+    [const { std::sync::atomic::AtomicU8::new(0) }; 2];
+
+/// The kinds of host pipelines on the pressure trace, by the queue a worker
+/// takes them from (`pipeline::make`), in the order of its counters.
+pub(crate) const PIPELINE_KINDS: [&str; 4] = ["requested", "early", "slow", "screen"];
+
+/// A DirectStorage worker takes a request (through `crate::stream_request_started`).
+pub(crate) fn stream_started() {
+    STREAM_RUNNING_NOW.fetch_add(1, Relaxed);
+}
+
+/// A DirectStorage worker is done with a request that filled `bytes` of
+/// title memory (through `crate::stream_request_finished`).
+pub(crate) fn stream_finished(bytes: u64) {
+    STREAM_FILLED_SO_FAR.fetch_add(bytes, Relaxed);
+    // (Never below zero, should a finish come without its start.)
+    let _ = STREAM_RUNNING_NOW.fetch_update(Relaxed, Relaxed, |n| Some(n.saturating_sub(1)));
+}
+
+/// A host pipeline of kind `kind` ([`PIPELINE_KINDS`]) is queued.
+pub(crate) fn pipeline_queued(kind: usize) {
+    PIPELINES_QUEUED_SO_FAR[kind.min(3)].fetch_add(1, Relaxed);
+}
+
+/// A worker made a host pipeline of kind `kind` ([`PIPELINE_KINDS`]).
+pub(crate) fn pipeline_made(kind: usize) {
+    PIPELINES_MADE_SO_FAR[kind.min(3)].fetch_add(1, Relaxed);
+}
+
+/// A host texture of `bytes` is made.
+pub(crate) fn host_texture_made(bytes: u64) {
+    HOST_TEXTURE_BYTES_SO_FAR.fetch_add(bytes, Relaxed);
+}
+
+/// `bytes` of the PC's memory are taken for a new host copy of title memory.
+pub(crate) fn copy_made(bytes: u64) {
+    COPY_BYTES_SO_FAR.fetch_add(bytes, Relaxed);
+}
+
+/// The two readers that keep a RAM band of their own.
+#[derive(Clone, Copy)]
+pub(crate) enum BandReader {
+    /// The heap buffer pass's copy budget (`draw::pass_band`).
+    HeapPass = 0,
+    /// The sweep of idle windows (`shadow::let_go_idle`).
+    WindowSweep = 1,
+}
+
+/// `reader` chose `band`: kept for the pressure trace.
+pub(crate) fn band_seen(reader: BandReader, band: crate::host::RamBand) {
+    BANDS_NOW[reader as usize].store(band_code(Some(band)), Relaxed);
+}
+
+/// A band as [`BANDS_NOW`] keeps it, and back.
+fn band_code(band: Option<crate::host::RamBand>) -> u8 {
+    use crate::host::RamBand;
+    match band {
+        None => 0,
+        Some(RamBand::Calm) => 1,
+        Some(RamBand::Watch) => 2,
+        Some(RamBand::High) => 3,
+    }
+}
+
+fn band_of(code: u8) -> Option<crate::host::RamBand> {
+    use crate::host::RamBand;
+    match code {
+        1 => Some(RamBand::Calm),
+        2 => Some(RamBand::Watch),
+        3 => Some(RamBand::High),
+        _ => None,
+    }
+}
+
+/// One look of the pressure trace: the PC's memory, the process's, the
+/// card's, both RAM bands, and the producers' counters ("so far" ones only
+/// grow; "now" ones are what is alive), in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Pressure {
+    /// Milliseconds since the trace began.
+    at_ms: u64,
+    /// The PC: physical memory free, and what is left to commit.
+    free: u64,
+    left: u64,
+    /// The process: in physical memory (the working set), and private.
+    working: u64,
+    private: u64,
+    /// The process's page faults so far (Windows counts them in 32 bits).
+    faults: u32,
+    /// The card's own memory (budget, in use), then the PC's shared with it
+    /// (budget, in use); `None` before the device is made.
+    card: Option<[u64; 4]>,
+    /// The heap buffer pass's band and the window sweep's; `None` before it
+    /// sampled one.
+    bands: [Option<crate::host::RamBand>; 2],
+    /// DirectStorage: filled so far, requests running now.
+    stream_filled: u64,
+    stream_running: u64,
+    /// Host pipelines made and queued so far, by [`PIPELINE_KINDS`]; waiting now.
+    pipelines_made: [u64; 4],
+    pipelines_queued: [u64; 4],
+    pipelines_waiting: u64,
+    /// Textures picked by index: bytes staged so far.
+    picked_staged: u64,
+    /// Host textures: bytes made so far, alive now.
+    host_texture_bytes: u64,
+    host_textures_alive: u64,
+    /// Host copies of title buffers and windows: bytes made so far, alive now.
+    copy_bytes: u64,
+    copies_alive: u64,
+    /// Upload buffers: bytes made so far; alive now, of host lists' scratch
+    /// chunks (kept spare ones too) and of their other upload buffers.
+    upload_bytes: u64,
+    scratch_alive: u64,
+    uploads_alive: u64,
+    /// Host lists alive now.
+    lists_alive: u64,
+}
+
+/// The pressure trace's line for the interval from `previous` to `now`.
+fn pressure_line(previous: &Pressure, now: &Pressure) -> String {
+    let mb = |bytes: u64| bytes >> 20;
+    let made = |so_far: fn(&Pressure) -> u64| mb(so_far(now).saturating_sub(so_far(previous)));
+    let kinds = |so_far: fn(&Pressure) -> [u64; 4]| {
+        let counts: Vec<String> = (0..4)
+            .map(|k| {
+                format!(
+                    "{} {}",
+                    so_far(now)[k].saturating_sub(so_far(previous)[k]),
+                    PIPELINE_KINDS[k]
+                )
+            })
+            .collect();
+        counts.join(", ")
+    };
+    let band = |band: Option<crate::host::RamBand>| {
+        band.map_or("unsampled".to_owned(), |b| format!("{b:?}"))
+    };
+    let card = match now.card {
+        Some([budget, used, shared_budget, shared]) => format!(
+            "the card: {} MB in use of a budget of {} MB, the PC's shared with it: {} MB in use of a \
+             budget of {} MB",
+            mb(used),
+            mb(budget),
+            mb(shared),
+            mb(shared_budget)
+        ),
+        None => "the card: no device yet".to_owned(),
+    };
+    format!(
+        "memory, pressure: {} ms since the last look; the PC: {} MB free, {} MB left to commit; the \
+         process: {} MB private, {} MB in memory, {} page faults; {card}; RAM bands: heap buffer pass \
+         {}, window sweep {}; made in the interval: DirectStorage filled {} MB ({} requests running \
+         now); host pipelines made: {}; queued: {} ({} waiting now); textures picked by index: {} MB \
+         staged; host textures: {} MB ({} MB alive); window and buffer copies: {} MB ({} MB alive); \
+         upload buffers: {} MB (alive: {} MB of list scratch, {} MB of other list uploads); {} host \
+         lists alive",
+        now.at_ms.saturating_sub(previous.at_ms),
+        mb(now.free),
+        mb(now.left),
+        mb(now.private),
+        mb(now.working),
+        now.faults.wrapping_sub(previous.faults),
+        band(now.bands[0]),
+        band(now.bands[1]),
+        made(|p| p.stream_filled),
+        now.stream_running,
+        kinds(|p| p.pipelines_made),
+        kinds(|p| p.pipelines_queued),
+        now.pipelines_waiting,
+        made(|p| p.picked_staged),
+        made(|p| p.host_texture_bytes),
+        mb(now.host_textures_alive),
+        made(|p| p.copy_bytes),
+        mb(now.copies_alive),
+        made(|p| p.upload_bytes),
+        mb(now.scratch_alive),
+        mb(now.uploads_alive),
+        now.lists_alive,
+    )
+}
+
+/// A look now, `began` being when the trace began. Atomics and Windows'
+/// instant queries only: the device if it is made already (never made
+/// here), and the card's memory without [`crate::host::Host::video_memory`]'s
+/// note of the last look, which says when the budget moved between two looks
+/// of the memory line and the sweep.
+fn pressure_now(began: std::time::Instant) -> Pressure {
+    use crate::host::{ALIVE, MADE};
+    let (working, private, free, left) = crate::host::ram_sample()
+        .map_or((0, 0, 0, 0), |(working, private, free, left, _, _)| {
+            (working, private, free, left)
+        });
+    let so_far = |counts: &[AtomicU64; 4]| counts.each_ref().map(|c| c.load(Relaxed));
+    Pressure {
+        at_ms: began.elapsed().as_millis() as u64,
+        free,
+        left,
+        working,
+        private,
+        faults: page_faults() as u32,
+        card: crate::host::made_host()
+            .and_then(|host| host.video_memory_groups())
+            .map(|[own, shared]| [own[0], own[1], shared[0], shared[1]]),
+        bands: BANDS_NOW.each_ref().map(|b| band_of(b.load(Relaxed))),
+        stream_filled: STREAM_FILLED_SO_FAR.load(Relaxed),
+        stream_running: STREAM_RUNNING_NOW.load(Relaxed),
+        pipelines_made: so_far(&PIPELINES_MADE_SO_FAR),
+        pipelines_queued: so_far(&PIPELINES_QUEUED_SO_FAR),
+        pipelines_waiting: crate::pipeline::making(),
+        picked_staged: crate::draw::HEAP_TEXTURE_BYTES.load(Relaxed),
+        host_texture_bytes: HOST_TEXTURE_BYTES_SO_FAR.load(Relaxed),
+        host_textures_alive: crate::resource::HOST_TEXTURES[1].load(Relaxed),
+        copy_bytes: COPY_BYTES_SO_FAR.load(Relaxed),
+        copies_alive: crate::shadow::LIVE[1].load(Relaxed),
+        upload_bytes: MADE[1].load(Relaxed),
+        scratch_alive: ALIVE[2].load(Relaxed),
+        uploads_alive: ALIVE[7].load(Relaxed),
+        lists_alive: ALIVE[0].load(Relaxed),
+    }
+}
+
+/// How often the pressure trace looks, from `VICTORY_PRESSURE_TRACE`
+/// (`asked`): unset or not a number, every 250 ms; `0`, never (no thread);
+/// a number, every that many milliseconds.
+fn trace_period(asked: Option<&str>) -> Option<std::time::Duration> {
+    match asked.map(|v| v.trim().parse::<u64>()) {
+        Some(Ok(0)) => None,
+        Some(Ok(ms)) => Some(std::time::Duration::from_millis(ms)),
+        None | Some(Err(_)) => Some(std::time::Duration::from_millis(250)),
+    }
+}
+
+/// Starts the pressure trace's thread, looking every `period`, if there is
+/// one; whether a thread started.
+fn spawn_trace(period: Option<std::time::Duration>) -> bool {
+    let Some(period) = period else {
+        return false;
+    };
+    std::thread::Builder::new()
+        .name("victory-pressure-trace".into())
+        .spawn(move || {
+            tracing::info!(
+                period_ms = period.as_millis() as u64,
+                "pressure trace: one line a period (VICTORY_PRESSURE_TRACE=0 turns it off, =<ms> sets the period)"
+            );
+            let began = std::time::Instant::now();
+            let mut last = pressure_now(began);
+            loop {
+                std::thread::sleep(period);
+                let now = pressure_now(began);
+                tracing::info!("{}", pressure_line(&last, &now));
+                last = now;
+            }
+        })
+        .is_ok()
+}
+
+/// Starts the pressure trace once, at the first submission (with
+/// `VICTORY_PRESSURE_TRACE`, [`trace_period`]).
+fn start_pressure_trace() {
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        spawn_trace(trace_period(
+            std::env::var("VICTORY_PRESSURE_TRACE").ok().as_deref(),
+        ));
+    });
+}
+
+#[cfg(test)]
+mod pressure_tests {
+    use super::*;
+    use crate::host::RamBand;
+    use std::time::Duration;
+
+    const MB: u64 = 1 << 20;
+
+    /// What each producer made in the interval is the difference of its
+    /// "so far" counter; what is alive is shown as it is now; the page
+    /// faults are those of the interval, across the 32-bit counter's wrap;
+    /// both bands are named.
+    #[test]
+    fn the_pressure_line_gives_the_interval_and_both_bands() {
+        let before = Pressure {
+            at_ms: 1_000,
+            faults: u32::MAX - 9,
+            stream_filled: 100 * MB,
+            stream_running: 1,
+            pipelines_made: [1, 2, 3, 4],
+            pipelines_queued: [5, 6, 7, 8],
+            picked_staged: 10 * MB,
+            host_texture_bytes: 1_000 * MB,
+            copy_bytes: 2_000 * MB,
+            upload_bytes: 3_000 * MB,
+            ..Default::default()
+        };
+        let after = Pressure {
+            at_ms: 1_250,
+            free: 512 * MB,
+            left: 1_024 * MB,
+            working: 9_000 * MB,
+            private: 20_000 * MB,
+            faults: 20,
+            card: Some([12_000 * MB, 3_000 * MB, 7_900 * MB, 4_500 * MB]),
+            bands: [Some(RamBand::High), Some(RamBand::Watch)],
+            stream_filled: 164 * MB,
+            stream_running: 3,
+            pipelines_made: [2, 2, 3, 6],
+            pipelines_queued: [5, 9, 7, 8],
+            pipelines_waiting: 25,
+            picked_staged: 42 * MB,
+            host_texture_bytes: 1_128 * MB,
+            host_textures_alive: 1_028 * MB,
+            copy_bytes: 2_064 * MB,
+            copies_alive: 1_564 * MB,
+            upload_bytes: 3_300 * MB,
+            scratch_alive: 256 * MB,
+            uploads_alive: 600 * MB,
+            lists_alive: 601,
+        };
+        let line = pressure_line(&before, &after);
+        for want in [
+            "memory, pressure: 250 ms since the last look",
+            "512 MB free, 1024 MB left to commit",
+            "20000 MB private, 9000 MB in memory, 30 page faults",
+            "the card: 3000 MB in use of a budget of 12000 MB",
+            "the PC's shared with it: 4500 MB in use of a budget of 7900 MB",
+            "heap buffer pass High, window sweep Watch",
+            "DirectStorage filled 64 MB (3 requests running now)",
+            "host pipelines made: 1 requested, 0 early, 0 slow, 2 screen",
+            "queued: 0 requested, 3 early, 0 slow, 0 screen (25 waiting now)",
+            "textures picked by index: 32 MB staged",
+            "host textures: 128 MB (1028 MB alive)",
+            "window and buffer copies: 64 MB (1564 MB alive)",
+            "upload buffers: 300 MB (alive: 256 MB of list scratch, 600 MB of other list uploads)",
+            "601 host lists alive",
+        ] {
+            assert!(line.contains(want), "{want:?} in {line:?}");
+        }
+    }
+
+    /// Before the device is made and before a reader has sampled its band
+    /// (where little RAM does not limit the budgets they never do), the line
+    /// says so instead of showing zeros or a band.
+    #[test]
+    fn the_pressure_line_names_what_is_not_there_yet() {
+        let line = pressure_line(&Pressure::default(), &Pressure::default());
+        assert!(line.contains("the card: no device yet"), "{line:?}");
+        assert!(
+            line.contains("heap buffer pass unsampled, window sweep unsampled"),
+            "{line:?}"
+        );
+    }
+
+    /// `VICTORY_PRESSURE_TRACE=0`: no trace and no thread.
+    #[test]
+    fn the_switch_at_0_starts_no_trace() {
+        assert_eq!(trace_period(Some("0")), None);
+        assert!(!spawn_trace(trace_period(Some("0"))));
+    }
+
+    /// Unset (or not a number): every 250 ms; a number: that many ms.
+    #[test]
+    fn the_switch_sets_the_period() {
+        assert_eq!(trace_period(None), Some(Duration::from_millis(250)));
+        assert_eq!(trace_period(Some("100")), Some(Duration::from_millis(100)));
+        assert_eq!(trace_period(Some(" 40 ")), Some(Duration::from_millis(40)));
+        assert_eq!(trace_period(Some("fast")), Some(Duration::from_millis(250)));
+    }
+
+    /// A look reads each producer's counter where it is bumped, also
+    /// DirectStorage's through the crate's public functions, and keeps a
+    /// band as it was chosen. (Other tests bump some of them too: at least.)
+    #[test]
+    fn a_look_reads_the_producers_counters() {
+        let began = std::time::Instant::now();
+        let before = pressure_now(began);
+        crate::stream_request_started();
+        let running = pressure_now(began).stream_running;
+        crate::stream_request_finished(3 * MB);
+        pipeline_queued(1);
+        pipeline_made(2);
+        host_texture_made(5 * MB);
+        copy_made(7 * MB);
+        let after = pressure_now(began);
+        assert!(running > before.stream_running, "{running} {before:?}");
+        assert!(after.stream_filled >= before.stream_filled + 3 * MB);
+        assert!(after.pipelines_queued[1] > before.pipelines_queued[1]);
+        assert!(after.pipelines_made[2] > before.pipelines_made[2]);
+        assert!(after.host_texture_bytes >= before.host_texture_bytes + 5 * MB);
+        assert!(after.copy_bytes >= before.copy_bytes + 7 * MB);
+        assert!(
+            after.private > 0 && after.free > 0 && after.left > 0,
+            "{after:?}"
+        );
+        for band in [
+            None,
+            Some(RamBand::Calm),
+            Some(RamBand::Watch),
+            Some(RamBand::High),
+        ] {
+            assert_eq!(band_of(band_code(band)), band);
+        }
+    }
+}
+
 /// Microseconds since the first call.
 fn now_us() -> u64 {
     static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
@@ -1343,6 +1780,7 @@ pub(crate) fn recorded(started: std::time::Instant) {
 /// A submission is called on this thread (before it waits for the
 /// submission lock).
 pub(crate) fn submission_begins() {
+    start_pressure_trace();
     let now = now_us();
     INSIDE.fetch_add(1, Relaxed);
     if !SUBMITTED_SINCE.load(Relaxed) && !SUBMITTED_SINCE.swap(true, Relaxed) {

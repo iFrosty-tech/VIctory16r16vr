@@ -803,7 +803,9 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
+        victory_gpu::stream_request_started();
         let result = execute(&job.request, &mut scratch);
+        victory_gpu::stream_request_finished(u64::from(job.request.destination_size));
         scratch.trim();
         reading.end();
         walls_request(&job.request, &result, started);

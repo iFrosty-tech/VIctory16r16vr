@@ -126,6 +126,25 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
+
+/// DirectStorage's side of the pressure trace (`copystat`'s `memory,
+/// pressure:` line): a worker takes a request. Diagnostics builds only;
+/// elsewhere it does nothing, so callers need no switch of their own.
+#[inline]
+pub fn stream_request_started() {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    copystat::stream_started();
+}
+
+/// As [`stream_request_started`]: a worker is done with a request that
+/// filled `bytes` of title memory.
+#[inline]
+pub fn stream_request_finished(bytes: u64) {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    copystat::stream_finished(bytes);
+    #[cfg(not(all(windows, feature = "diagnostics")))]
+    let _ = bytes;
+}
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

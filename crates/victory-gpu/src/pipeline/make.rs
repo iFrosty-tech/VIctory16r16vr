@@ -43,6 +43,10 @@ pub(crate) struct Pending {
     used: AtomicBool,
     /// A pass over the screen ([`GraphicsState::screen_pass`]).
     screen: bool,
+    /// The queue a worker took it from, for the pressure trace's count of
+    /// pipelines made (diagnostics builds, [`kind_of`]).
+    #[cfg(feature = "diagnostics")]
+    made_as: AtomicU8,
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -68,6 +72,8 @@ impl Pending {
             made: OnceLock::new(),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
+            #[cfg(feature = "diagnostics")]
+            made_as: AtomicU8::new(0),
         }
     }
 
@@ -355,6 +361,12 @@ impl Queue {
         } else {
             self.early.push_back(p.clone());
         }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::pipeline_queued(kind_of(
+            priority == REQUESTED,
+            p.screen && screens_first(),
+            slow,
+        ));
         Some(prev == NOT_QUEUED)
     }
 
@@ -375,8 +387,31 @@ impl Queue {
             }
         }
         let p = p?;
+        #[cfg(feature = "diagnostics")]
+        p.made_as.store(
+            kind_of(
+                p.queue_state.load(Ordering::Relaxed) == REQUESTED,
+                p.screen && screens_first(),
+                p.was_slow.load(Ordering::Relaxed),
+            ) as u8,
+            Ordering::Relaxed,
+        );
         p.queue_state.store(MAKING, Ordering::Relaxed);
         Some(p)
+    }
+}
+
+/// The queue an entry goes to and is taken from ([`Queue::push_as`]), as
+/// the pressure trace counts it (`crate::copystat::PIPELINE_KINDS`):
+/// requested by a draw (0) or a pass over the screen so requested (3), else
+/// queued at creation, known to take long (2) or not (1).
+#[cfg(feature = "diagnostics")]
+fn kind_of(requested: bool, screen: bool, slow: bool) -> usize {
+    match (requested, screen, slow) {
+        (true, true, _) => 3,
+        (true, false, _) => 0,
+        (false, _, true) => 2,
+        (false, _, false) => 1,
     }
 }
 
@@ -471,6 +506,10 @@ fn workers() -> bool {
                     loop {
                         let p = next(screens_only);
                         p.make();
+                        #[cfg(feature = "diagnostics")]
+                        crate::copystat::pipeline_made(usize::from(
+                            p.made_as.load(Ordering::Relaxed),
+                        ));
                         if p.was_slow.load(Ordering::Relaxed) {
                             let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
                             queue.slow_now -= 1;
@@ -642,5 +681,39 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    /// The pressure trace counts each pipeline a worker makes by the queue
+    /// it took it from (`copystat::PIPELINE_KINDS`: requested, early, slow,
+    /// screen); a promoted early entry counts as requested.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn pipelines_are_counted_by_the_queue_they_are_taken_from() {
+        let of = |screen| {
+            let mut p = Pending::new(Vec::new(), None);
+            p.screen = screen;
+            Arc::new(p)
+        };
+        let (asked, promoted, early, slow, screen) =
+            (of(false), of(false), of(false), of(false), of(true));
+        let mut queue = Queue::new();
+        assert_eq!(queue.push_as(&promoted, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&early, EARLY, false), Some(true));
+        assert_eq!(queue.push_as(&slow, EARLY, true), Some(true));
+        assert_eq!(queue.push_as(&asked, REQUESTED, false), Some(true));
+        assert_eq!(queue.push_as(&promoted, REQUESTED, false), Some(false));
+        assert_eq!(queue.push_as(&screen, REQUESTED, false), Some(true));
+        let taken: Vec<(Arc<Pending>, u8)> = std::iter::from_fn(|| queue.pop(false, 1))
+            .map(|p| {
+                let kind = p.made_as.load(Ordering::Relaxed);
+                (p, kind)
+            })
+            .collect();
+        let kind = |p: &Arc<Pending>| taken.iter().find(|(q, _)| Arc::ptr_eq(p, q)).map(|t| t.1);
+        assert_eq!(kind(&asked), Some(0));
+        assert_eq!(kind(&promoted), Some(0));
+        assert_eq!(kind(&early), Some(1));
+        assert_eq!(kind(&slow), Some(2));
+        assert_eq!(kind(&screen), Some(if screens_first() { 3 } else { 0 }));
     }
 }
