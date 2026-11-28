@@ -1556,6 +1556,24 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
+#[cfg(windows)]
+thread_local! {
+    /// [`hosted_here`].
+    static HOSTED_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// How many host textures the calling thread has made ([`hosted`]) since it
+/// began. The emergency floor reads it with the copies the thread made
+/// (`crate::shadow::made_here`) at the start of each draw (`crate::draw`,
+/// `crate::pace::floor_stall`): in the Floor band, a recording thread that
+/// made new ones since its last draw there stalls before the next. It
+/// cannot stall here: the texture's own lock is taken below, and callers
+/// hold others of ours (a descriptor slot's, `HostHeap::mirror`).
+#[cfg(windows)]
+pub(crate) fn hosted_here() -> u64 {
+    HOSTED_HERE.with(std::cell::Cell::get)
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
@@ -1676,6 +1694,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        HOSTED_HERE.with(|n| n.set(n.get().wrapping_add(1)));
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -4671,5 +4690,37 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    /// A host texture is made as before, and counts one for the thread that
+    /// made it ([`hosted_here`], which the emergency floor reads at a draw's
+    /// start); asking for it again makes and counts nothing.
+    #[cfg(windows)]
+    #[test]
+    fn a_host_texture_made_counts_one_for_its_thread() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+        };
+        if crate::host::host().is_none() {
+            return;
+        }
+        // 256x256 BC7, nine levels, as above.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = placed_bytes(&desc).unwrap();
+        let before = hosted_here();
+        // SAFETY: memory of our own that stays.
+        let at = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                whole as usize,
+                MEM_RESERVE | MEM_COMMIT,
+                PAGE_READWRITE,
+            )
+        };
+        let texture = texture_at(at as u64, &desc).unwrap();
+        let copy = host_copy(texture).unwrap();
+        assert_eq!(hosted_here(), before + 1);
+        assert_eq!(host_copy(texture).unwrap().serial, copy.serial);
+        assert_eq!(hosted_here(), before + 1);
     }
 }

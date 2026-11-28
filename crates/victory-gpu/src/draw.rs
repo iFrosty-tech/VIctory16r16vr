@@ -1304,6 +1304,25 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     list.fill_scratch(address as *const u8, len)
 }
 
+/// The emergency floor (T17.10, `crate::pace::floor_stall`), first thing in
+/// each draw and dispatch the title records, before anything of it is
+/// looked up or made: in the Floor band, a recording thread that made new
+/// copies of title memory (`crate::shadow::made_here`) or host textures
+/// (`crate::resource::hosted_here`) since its last draw there sleeps a
+/// little, then the draw goes on as before.
+///
+/// Where those are made, locks of ours are held (the maps of copies in
+/// `lookup` and `loose`, the texture's own in `hosted`, a descriptor
+/// slot's in `HostHeap::mirror` around `hosted`), so the stall is here.
+/// Here the only lock of ours is the title list's own draw state
+/// (`crate::list` `with_state`), which the submitting thread takes only for
+/// lists the title has closed and submitted, that nothing records into.
+fn floor_stall() {
+    crate::pace::floor_stall(|| {
+        crate::shadow::made_here().wrapping_add(crate::resource::hosted_here())
+    });
+}
+
 macro_rules! once {
     ($($arg:tt)*) => {{
         static ONCE: std::sync::Once = std::sync::Once::new();
@@ -3327,6 +3346,7 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        floor_stall();
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -3791,6 +3811,7 @@ impl State {
     /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
     /// programs are one-dimensional).
     pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+        floor_stall();
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
@@ -4262,6 +4283,7 @@ impl State {
         first: u32,
         first_instance: u32,
     ) {
+        floor_stall();
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
@@ -4371,6 +4393,7 @@ impl State {
         base: i32,
         first_instance: u32,
     ) {
+        floor_stall();
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("indexed", indices, first);
@@ -4484,6 +4507,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        floor_stall();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5237,6 +5261,28 @@ mod tests {
         assert_eq!(staging_budget_per_frame(Some(20 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(24 * GIB)), 384 * MIB);
         assert_eq!(staging_budget_per_frame(Some(32 * GIB)), 384 * MIB);
+    }
+
+    /// Each draw and dispatch the title records asks the emergency floor
+    /// once, at its start (T17.10), so one draw stalls once at most: 20 ms.
+    #[test]
+    fn each_draw_and_dispatch_asks_the_floor_once() {
+        let (_, list) = crate::list::test_list();
+        let Some(host) = crate::list::host_list(list) else {
+            return;
+        };
+        let mut state = super::State::default();
+        let asked = crate::pace::floor_asks();
+        state.draw(host, 3, 1, 0, 0);
+        assert_eq!(crate::pace::floor_asks(), asked + 1, "draw");
+        state.draw_indexed(host, 3, 1, 0, 0, 0);
+        assert_eq!(crate::pace::floor_asks(), asked + 2, "indexed draw");
+        state.dispatch(host, 1, 1, 1, 0);
+        assert_eq!(crate::pace::floor_asks(), asked + 3, "dispatch");
+        state.dispatch_mesh(host, 1);
+        assert_eq!(crate::pace::floor_asks(), asked + 4, "mesh dispatch");
+        assert!(!state.execute_indirect(host, (0, 16, 1), 0x1000, None));
+        assert_eq!(crate::pace::floor_asks(), asked + 5, "indirect execution");
     }
 }
 

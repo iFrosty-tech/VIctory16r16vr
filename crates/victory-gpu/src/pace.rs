@@ -475,11 +475,145 @@ pub(crate) fn shared_band_for(
     band().map(Band::ram_band)
 }
 
+/// The emergency floor (T17.10): its own switch, the most one draw stalls,
+/// the most one thread stalls in a second, and the step between two looks
+/// at the band, in milliseconds (A16).
+const FLOOR_SWITCH: &str = "VICTORY_PACE_FLOOR";
+const FLOOR_DRAW_MS: u64 = 20;
+const FLOOR_SECOND_MS: u64 = 500;
+const FLOOR_STEP_MS: u64 = 5;
+
+/// How long a draw may stall in `band`, its thread having stalled `spent`
+/// milliseconds in this second: none outside Floor, at most 20 ms, and none
+/// once the thread has stalled 500 ms in the second.
+fn floor_wait(band: Band, spent: u64) -> u64 {
+    if band != Band::Floor {
+        return 0;
+    }
+    FLOOR_DRAW_MS.min(FLOOR_SECOND_MS.saturating_sub(spent))
+}
+
+/// What a recording thread keeps for the emergency floor: the second its
+/// stalls are counted in (`now_ms / 1000`), the milliseconds it stalled in
+/// that second, and its production mark at its last draw in Floor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FloorBudget {
+    second: u64,
+    spent: u64,
+    seen: u64,
+}
+
+impl FloorBudget {
+    const NEW: Self = Self {
+        second: 0,
+        spent: 0,
+        seen: 0,
+    };
+}
+
+thread_local! {
+    /// This thread's [`FloorBudget`].
+    static FLOOR_BUDGET: std::cell::Cell<FloorBudget> =
+        const { std::cell::Cell::new(FloorBudget::NEW) };
+}
+
+/// The emergency floor (T17.10), asked by each draw and dispatch the title
+/// records, at its start (`crate::draw`), before the draw looks anything up
+/// or makes anything. In Floor, if the thread made a new copy or host
+/// texture since its last draw in Floor (`made`: its production mark, which
+/// only grows), the thread sleeps in steps of 5 ms until the band leaves
+/// Floor: at most 20 ms for the draw and 500 ms in a second. Then the draw
+/// goes on as before; nothing is refused or skipped. In any other band,
+/// before the first sample, and with `VICTORY_PACE_FLOOR=0` or
+/// `VICTORY_PACE=0` ([`brake`]): one look at the band, no clock and no
+/// sleep. The milliseconds slept.
+pub(crate) fn floor_stall(made: impl FnOnce() -> u64) -> u64 {
+    #[cfg(test)]
+    FLOOR_ASKED.with(|asked| asked.set(asked.get() + 1));
+    let band = brake(FLOOR_SWITCH);
+    if band != Some(Band::Floor) {
+        return 0;
+    }
+    let slept = FLOOR_BUDGET.with(|budget| {
+        let mut kept = budget.get();
+        let slept = floor_stall_with(
+            &mut kept,
+            band,
+            made(),
+            || brake(FLOOR_SWITCH),
+            crate::host::now_ms,
+            |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+        );
+        budget.set(kept);
+        slept
+    });
+    static SAID: AtomicBool = AtomicBool::new(false);
+    if slept > 0 && !SAID.load(Ordering::Relaxed) && !SAID.swap(true, Ordering::Relaxed) {
+        tracing::info!(
+            slept_ms = slept,
+            "memory, pace: the floor band stalls the title's recording threads before their draws (at most 20 ms a draw and 500 ms a second each)"
+        );
+    }
+    slept
+}
+
+/// [`floor_stall`] for the band at the draw's start (`band`), the thread's
+/// production mark (`made`), a later look at the band (`band_now`), the
+/// clock (`now`, milliseconds) and a sleep (`sleep`, milliseconds), on the
+/// thread's budget. Outside Floor, or with nothing new made, it touches
+/// neither the budget, the clock, the band nor the sleep. A step that
+/// sleeps longer than asked counts what the clock saw, so the budget is
+/// spent in real time and the stall ends at the step that reaches 20 ms.
+fn floor_stall_with(
+    budget: &mut FloorBudget,
+    band: Option<Band>,
+    made: u64,
+    mut band_now: impl FnMut() -> Option<Band>,
+    mut now: impl FnMut() -> u64,
+    mut sleep: impl FnMut(u64),
+) -> u64 {
+    if band != Some(Band::Floor) || made == budget.seen {
+        return 0;
+    }
+    budget.seen = made;
+    let start = now();
+    if budget.second != start / 1000 {
+        budget.second = start / 1000;
+        budget.spent = 0;
+    }
+    let most = floor_wait(Band::Floor, budget.spent);
+    let mut slept = 0;
+    while slept < most {
+        if slept > 0 && band_now() != Some(Band::Floor) {
+            break;
+        }
+        let step = FLOOR_STEP_MS.min(most - slept);
+        sleep(step);
+        slept = (slept + step).max(now().saturating_sub(start));
+    }
+    budget.spent += slept;
+    slept
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: how many times this thread asked [`floor_stall`].
+    static FLOOR_ASKED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Tests: how many times the calling thread asked [`floor_stall`], so a
+/// draw's test sees that each draw asks once, whatever other tests do.
+#[cfg(test)]
+pub(crate) fn floor_asks() -> u32 {
+    FLOOR_ASKED.with(std::cell::Cell::get)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        Band, GIB, Pace, SPAWNS, Sample, band, brake, brake_for, off, pace_band, pacing,
-        pacing_from, read_once, sampled, shared_band, shared_band_for,
+        Band, FLOOR_SWITCH, FloorBudget, GIB, Pace, SPAWNS, Sample, band, brake, brake_for,
+        floor_stall_with, floor_wait, off, pace_band, pacing, pacing_from, read_once, sampled,
+        shared_band, shared_band_for,
     };
     use crate::host::{RamBand, ram_band};
     use std::cell::Cell;
@@ -1052,5 +1186,143 @@ mod tests {
             assert_eq!(shared_band(), None);
             assert_eq!(band(), Band::Calm);
         }
+    }
+
+    /// The emergency floor waits in Floor only (T17.10).
+    #[test]
+    fn floor_wait_is_zero_outside_floor() {
+        for band in [Band::Calm, Band::Watch, Band::High] {
+            for spent in [0, 100, 499, 500] {
+                assert_eq!(floor_wait(band, spent), 0, "{band:?} after {spent} ms");
+            }
+        }
+    }
+
+    /// One draw waits 20 ms at most, whatever its thread spent before.
+    #[test]
+    fn floor_wait_is_at_most_20_ms_a_call() {
+        assert_eq!(floor_wait(Band::Floor, 0), 20);
+        for spent in 0..=600 {
+            assert!(floor_wait(Band::Floor, spent) <= 20, "after {spent} ms");
+        }
+    }
+
+    /// Once its thread stalled 500 ms in the second, a draw waits no more in
+    /// it; just before, what is left of the 500 ms.
+    #[test]
+    fn floor_wait_is_zero_once_500_ms_are_spent_in_the_second() {
+        assert_eq!(floor_wait(Band::Floor, 500), 0);
+        assert_eq!(floor_wait(Band::Floor, 520), 0);
+        assert_eq!(floor_wait(Band::Floor, 490), 10);
+        assert_eq!(floor_wait(Band::Floor, 480), 20);
+    }
+
+    /// `floor_stall_with` from Floor, for a thread whose production mark is
+    /// `made`, with a clock at `start` ms that each sleep moves on by what
+    /// it asked times `over`, and `band_now` for each later look: the
+    /// milliseconds slept and the sleeps asked.
+    fn stall(
+        budget: &mut FloorBudget,
+        (start, over): (u64, u64),
+        made: u64,
+        band_now: impl FnMut() -> Option<Band>,
+    ) -> (u64, Vec<u64>) {
+        let now = Cell::new(start);
+        let sleeps = std::cell::RefCell::new(Vec::new());
+        let slept = floor_stall_with(
+            budget,
+            Some(Band::Floor),
+            made,
+            band_now,
+            || now.get(),
+            |ms| {
+                sleeps.borrow_mut().push(ms);
+                now.set(now.get() + ms * over);
+            },
+        );
+        (slept, sleeps.into_inner())
+    }
+
+    /// While Floor holds, a draw sleeps in steps of 5 ms, 20 ms in all; it
+    /// stops at the first look that finds the band out of Floor. A step that
+    /// sleeps longer than asked counts what the clock saw.
+    #[test]
+    fn the_floor_stall_sleeps_in_steps_of_5_ms_while_floor_holds() {
+        let floor = || Some(Band::Floor);
+        let mut budget = FloorBudget::NEW;
+        assert_eq!(stall(&mut budget, (1000, 1), 1, floor), (20, vec![5; 4]));
+        assert_eq!(budget.spent, 20);
+        let mut looks = [Some(Band::Floor), Some(Band::High)].into_iter();
+        let mut budget = FloorBudget::NEW;
+        let left = || looks.next().flatten();
+        assert_eq!(stall(&mut budget, (1000, 1), 1, left), (10, vec![5; 2]));
+        let mut budget = FloorBudget::NEW;
+        assert_eq!(stall(&mut budget, (1000, 1), 1, || None), (5, vec![5]));
+        // Each 5 ms asked takes 15: 15 ms, then 30, and the stall ends.
+        let mut budget = FloorBudget::NEW;
+        assert_eq!(stall(&mut budget, (1000, 3), 1, floor), (30, vec![5; 2]));
+        assert_eq!(budget.spent, 30);
+    }
+
+    /// A thread stalls 500 ms at most in one second of the clock: 25 draws
+    /// of 20 ms, then none; 20 ms again in the next second.
+    #[test]
+    fn a_thread_stalls_at_most_500_ms_a_second() {
+        let floor = || Some(Band::Floor);
+        let mut budget = FloorBudget::NEW;
+        let mut total = 0;
+        for made in 1..=30 {
+            total += stall(&mut budget, (5000 + total, 1), made, floor).0;
+        }
+        assert_eq!((total, budget.spent), (500, 500));
+        assert_eq!(stall(&mut budget, (5999, 1), 31, floor), (0, vec![]));
+        assert_eq!(stall(&mut budget, (6000, 1), 32, floor).0, 20);
+        assert_eq!((budget.second, budget.spent), (6, 20));
+    }
+
+    /// In Floor a draw stalls only if its thread made a new copy or host
+    /// texture since its last draw in Floor; a thread that made none never.
+    #[test]
+    fn the_floor_stalls_only_a_thread_that_made_something_new() {
+        let floor = || Some(Band::Floor);
+        let mut budget = FloorBudget::NEW;
+        assert_eq!(stall(&mut budget, (0, 1), 0, floor), (0, vec![]));
+        assert_eq!(stall(&mut budget, (0, 1), 7, floor).0, 20);
+        assert_eq!(stall(&mut budget, (20, 1), 7, floor), (0, vec![]));
+        assert_eq!(stall(&mut budget, (20, 1), 8, floor).0, 20);
+    }
+
+    /// In any other band, before the first sample, and with
+    /// `VICTORY_PACE_FLOOR=0` or `VICTORY_PACE=0` (no band from `brake`), a
+    /// draw goes on as before T17.10: no sleep, no clock, no later look at
+    /// the band, the thread's budget as it was.
+    #[test]
+    fn outside_floor_a_draw_goes_on_with_no_clock_and_no_sleep() {
+        let kept = FloorBudget {
+            second: 3,
+            spent: 40,
+            seen: 1,
+        };
+        for band in [None, Some(Band::Calm), Some(Band::Watch), Some(Band::High)] {
+            let mut budget = kept;
+            let slept = floor_stall_with(
+                &mut budget,
+                band,
+                2,
+                || panic!("band looked at again"),
+                || panic!("clock read"),
+                |_| panic!("slept"),
+            );
+            assert_eq!((slept, budget), (0, kept), "{band:?}");
+        }
+        assert_eq!(FLOOR_SWITCH, "VICTORY_PACE_FLOOR");
+        let floor = || Some(Band::Floor);
+        let switch = |v: &'static str| move || !off(Some(OsStr::new(v)));
+        assert_eq!(brake_for(true, switch("0"), floor), None);
+        assert_eq!(
+            brake_for(pacing_from(true, zero("VICTORY_PACE")), switch("1"), floor),
+            None
+        );
+        assert_eq!(brake_for(true, switch("1"), floor), Some(Band::Floor));
     }
 }
