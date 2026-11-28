@@ -117,10 +117,14 @@ them stages at most 32 MiB a frame in High and none in Floor; in Calm and
 Watch its budget is as before. In Floor it also makes no new host copy of
 one, as on a card with no room: the slots wait and show their texture later,
 grey or black meanwhile. Textures a draw binds are never held, nor those a
-draw of the title's bake picks, and a set `VICTORY_TEXTURE_STAGE_MB` still
-sets the budget. The `textures picked by index: none new in the Floor RAM
-band` line says, once, that it held some. `VICTORY_PACE_TEXTURES=0` turns
-this brake off alone.
+draw of the title's bake picks. A set `VICTORY_TEXTURE_STAGE_MB` skips the
+band's budget, but the Floor refusal still applies. The band is read at the
+pass's start and again at each 32 MiB the pass stages, for both the refusal
+and the budget: a pass that began in Calm or Watch takes the High or Floor
+budget as soon as the band rises, and a budget is never raised within a pass.
+The `textures picked by index: none new in the Floor RAM band` line says,
+once, that it held some. `VICTORY_PACE_TEXTURES=0` turns this brake off
+alone.
 
 Windows of title memory outside buffers go to the card's memory with no RAM
 side, up to 2048 MiB of them, while a fifth of the card's budget is free

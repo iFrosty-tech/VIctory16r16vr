@@ -2804,14 +2804,19 @@ impl State {
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
         // 400 MB past its line while the world loaded: run 193).
+        // The band is read again then too, for the room and the budget alike.
         let mut since_asked = 0u64;
+        // One line, whether the pass's start or a re-ask finds the Floor band.
+        let held_in_floor = || {
+            once!(
+                "textures picked by index: none new in the Floor RAM band; they wait (VICTORY_PACE_TEXTURES=0: as before)"
+            );
+        };
         if !card {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
         } else if !room {
-            once!(
-                "textures picked by index: none new in the Floor RAM band; they wait (VICTORY_PACE_TEXTURES=0: as before)"
-            );
+            held_in_floor();
         }
         let mut refused = 0;
         // Room again: the slots held back while the card was full are due
@@ -2906,10 +2911,10 @@ impl State {
         // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox: the frame's ceiling while
         // the system is short of memory, after the catch-up and early budgets;
         // not for a bake, which samples its textures at once.) The brake on
-        // textures picked by index sets it by the band (T17.5).
-        let bytes_at_most = if required || asked.is_some() {
-            bytes_at_most
-        } else {
+        // textures picked by index caps it by the band (T17.5), here and at
+        // each re-ask below (`capped`).
+        let capped = !required && asked.is_none();
+        let mut bytes_at_most = if capped {
             crate::residency::prefetch_limit_for(
                 brake,
                 bytes_at_most,
@@ -2918,6 +2923,8 @@ impl State {
                 crate::residency::limited_host_ram(),
                 crate::texture::live_staging_bytes(),
             )
+        } else {
+            bytes_at_most
         };
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
@@ -3253,13 +3260,18 @@ impl State {
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             since_asked += bytes;
-            if room && since_asked >= 32 << 20 {
+            if since_asked >= 32 << 20 {
                 since_asked = 0;
-                room = crate::resource::picked_room(
-                    crate::resource::room(crate::host::host().and_then(|h| h.video_memory())),
-                    crate::residency::texture_brake(),
-                    required,
-                );
+                let band = crate::residency::texture_brake();
+                if room {
+                    let memory_now = crate::host::host().and_then(|h| h.video_memory());
+                    let card_now = crate::resource::room(memory_now);
+                    room = crate::resource::picked_room(card_now, band, required);
+                    if card_now && !room {
+                        held_in_floor();
+                    }
+                }
+                bytes_at_most = crate::residency::prefetch_limit_again(band, bytes_at_most, capped);
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);

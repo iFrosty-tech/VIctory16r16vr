@@ -219,13 +219,16 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 /// band of the brake on them ([`prefetch_limit_for`]).
 const HIGH_PREFETCH: u64 = 32 * MIB;
 
+/// The switch of the brake on textures picked by index (T17.5).
+const PACE_TEXTURES_SWITCH: &str = "VICTORY_PACE_TEXTURES";
+
 /// The process band for the brake on textures picked by index (T17.5):
-/// [`crate::pace::brake`] with the brake's switch, `VICTORY_PACE_TEXTURES`.
+/// [`crate::pace::brake`] with the brake's switch, [`PACE_TEXTURES_SWITCH`].
 /// `None` where little RAM does not limit the budgets, with the switch or
 /// `VICTORY_PACE` at `0`, or before the band's first sample: the heap
 /// texture pass is then as it was.
 pub(crate) fn texture_brake() -> Option<Band> {
-    crate::pace::brake("VICTORY_PACE_TEXTURES")
+    crate::pace::brake(PACE_TEXTURES_SWITCH)
 }
 
 /// [`prefetch_limit`] with the brake on textures picked by index (T17.5),
@@ -240,10 +243,29 @@ pub(crate) fn prefetch_limit_for(
     staging: u64,
 ) -> u64 {
     let limit = prefetch_limit(bytes, pressure, critical, limited, staging);
+    band_cap(band, limit)
+}
+
+/// The budget of a heap texture pass at a re-ask (T17.5): the budget it
+/// has (`budget`), capped by the band now (`band`, from [`texture_brake`])
+/// as [`prefetch_limit_for`] caps it at the pass's start, and never raised.
+/// Kept where the pass's start did not cap it (`capped` false: a draw of
+/// the title's bake, or a set `VICTORY_TEXTURE_STAGE_MB`).
+pub(crate) fn prefetch_limit_again(band: Option<Band>, budget: u64, capped: bool) -> u64 {
+    if capped {
+        band_cap(band, budget)
+    } else {
+        budget
+    }
+}
+
+/// The brake's cap on a budget: no band, Calm and Watch keep it; High at
+/// most [`HIGH_PREFETCH`]; Floor nothing.
+fn band_cap(band: Option<Band>, budget: u64) -> u64 {
     match band {
         Some(Band::Floor) => 0,
-        Some(Band::High) => limit.min(HIGH_PREFETCH),
-        Some(Band::Calm | Band::Watch) | None => limit,
+        Some(Band::High) => budget.min(HIGH_PREFETCH),
+        Some(Band::Calm | Band::Watch) | None => budget,
     }
 }
 
@@ -337,13 +359,42 @@ mod tests {
         }
     }
 
+    /// T17.5: a pass that began in Calm or Watch and finds High or Floor at
+    /// a re-ask is capped as a pass that begins there; a lower budget stays.
+    #[test]
+    fn a_pass_that_finds_a_higher_band_at_a_reask_takes_its_budget() {
+        let high = Some(Band::High);
+        assert_eq!(prefetch_limit_again(high, 384 << 20, true), 32 << 20);
+        assert_eq!(prefetch_limit_again(high, 16 << 20, true), 16 << 20);
+        assert_eq!(prefetch_limit_again(Some(Band::Floor), 128 << 20, true), 0);
+    }
+
+    /// At a re-ask no band, Calm and Watch keep the budget the pass began
+    /// with, and so does every band where the pass's start did not cap it (a
+    /// draw of the title's bake, a set `VICTORY_TEXTURE_STAGE_MB`).
+    #[test]
+    fn a_reask_never_raises_or_caps_a_budget_the_band_leaves_alone() {
+        let lower = [None, Some(Band::Calm), Some(Band::Watch)];
+        let higher = [Some(Band::High), Some(Band::Floor)];
+        for budget in [0, 16 << 20, 384 << 20] {
+            for band in lower {
+                assert_eq!(prefetch_limit_again(band, budget, true), budget, "{band:?}");
+            }
+            for band in lower.into_iter().chain(higher) {
+                let again = prefetch_limit_again(band, budget, false);
+                assert_eq!(again, budget, "{band:?}");
+            }
+        }
+    }
+
     /// The brake reads its own switch: no band with `VICTORY_PACE_TEXTURES=0`,
     /// with `VICTORY_PACE=0`, or where little RAM does not limit the budgets
     /// (a run with a switch at `0` checks that side); otherwise the process
     /// band, once the sampler has sampled.
     #[test]
     fn the_texture_brake_follows_its_switch() {
-        let zero = std::env::var_os("VICTORY_PACE_TEXTURES").is_some_and(|v| v == "0");
+        assert_eq!(PACE_TEXTURES_SWITCH, "VICTORY_PACE_TEXTURES");
+        let zero = std::env::var_os(PACE_TEXTURES_SWITCH).is_some_and(|v| v == "0");
         if zero || !crate::pace::pacing() {
             assert_eq!(texture_brake(), None);
             return;
