@@ -232,17 +232,28 @@ extern "system" fn create_queue(
 ///
 /// `VICTORY_DSTORAGE_STAGING_MB=<n>`: at least that much (codec-d/cool_fox
 /// 641835a4, which makes it 256 MiB by default, so multi-MB RPF chunks do
-/// not starve the other cores); unset: what the title asks for.
+/// not starve the other cores); unset: what the title asks for. Set, the RAM
+/// band brake is off and requests start as on a larger PC ([`paced`]).
 extern "system" fn set_staging_buffer_size(_: Factory, size: u32) -> HRESULT {
-    static FLOOR_MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let floor = *FLOOR_MB.get_or_init(|| {
-        std::env::var("VICTORY_DSTORAGE_STAGING_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(0)
-    }) << 20;
+    let floor = staging_floor_mb().unwrap_or(0) << 20;
     tracing::info!(size, floor, "dstorage: staging buffer size");
     if let Some(scheduler) = scheduler() {
         scheduler.lock().staging = u64::from(size).max(floor);
     }
     S_OK
+}
+
+/// `VICTORY_DSTORAGE_STAGING_MB` as a whole number of MiB, read once; `None`
+/// when it is unset or not a number. Set, it is the staging buffer's floor
+/// ([`set_staging_buffer_size`]) and it turns the RAM band brake off
+/// ([`paced`]).
+fn staging_floor_mb() -> Option<u64> {
+    static FLOOR_MB: OnceLock<Option<u64>> = OnceLock::new();
+    *FLOOR_MB.get_or_init(|| {
+        std::env::var("VICTORY_DSTORAGE_STAGING_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    })
 }
 
 fn text(name: *const c_char) -> String {
@@ -873,10 +884,24 @@ const BAND_LOOK: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// The process RAM band for the admission of requests (`admits`): `Some`
 /// only where little RAM limits the budgets, with neither `VICTORY_PACE` nor
-/// [`PACE_SWITCH`] at `0`, once the band was sampled. `None` keeps the
-/// admission from before.
+/// [`PACE_SWITCH`] at `0` and `VICTORY_DSTORAGE_STAGING_MB` unset, once the
+/// band was sampled. `None` keeps the admission and the worker wait from
+/// before.
 fn paced() -> Option<PaceBand> {
-    victory_gpu::pace_brake(PACE_SWITCH)
+    paced_for(staging_floor_mb().is_some(), || {
+        victory_gpu::pace_brake(PACE_SWITCH)
+    })
+}
+
+/// [`paced`] for whether `VICTORY_DSTORAGE_STAGING_MB` is set
+/// (`staging_set`), with `band` the brake's band, asked only when it is not:
+/// a set staging value wins, as a set value wins over the other brakes, so
+/// requests start and workers wait as before in every band.
+fn paced_for(staging_set: bool, band: impl FnOnce() -> Option<PaceBand>) -> Option<PaceBand> {
+    if staging_set {
+        return None;
+    }
+    band()
 }
 
 /// How long a worker that started nothing waits before it tries again: in
@@ -2608,6 +2633,54 @@ mod tests {
                 assert_eq!(idle_wait(band, held_back), None, "{band:?} {held_back}");
             }
         }
+    }
+
+    /// The two requests of the High test above: 8 MiB of staging running, a
+    /// second of 16 MiB waiting.
+    fn eight_running_sixteen_waiting() -> Lanes {
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read(&mut l, 0, ZLIB, 8 * MIB);
+        read(&mut l, 0, ZLIB, 16 * MIB);
+        l.submit(0, false);
+        l.start(None).unwrap();
+        l
+    }
+
+    /// A set `VICTORY_DSTORAGE_STAGING_MB` wins: the brake is off in every
+    /// band, so admission and the worker wait are those from before, and the
+    /// band is not asked.
+    #[test]
+    fn a_set_staging_value_turns_the_brake_off() {
+        for band in [PaceBand::High, PaceBand::Floor] {
+            let paced = paced_for(true, || Some(band));
+            let mut l = eight_running_sixteen_waiting();
+            assert!(l.start(paced).is_some(), "{band:?}: 8 + 16 MiB fit in 32");
+            assert_eq!(idle_wait(paced, true), None, "{band:?}: waits to be woken");
+        }
+        assert_eq!(paced_for(true, || panic!("band asked")), None);
+    }
+
+    /// Unset, the brake keeps the band (pinned).
+    #[test]
+    fn an_unset_staging_value_keeps_the_brake() {
+        for band in [
+            None,
+            Some(PaceBand::Calm),
+            Some(PaceBand::High),
+            Some(PaceBand::Floor),
+        ] {
+            assert_eq!(paced_for(false, || band), band);
+        }
+        let mut l = eight_running_sixteen_waiting();
+        assert!(l.start(paced_for(false, || Some(PaceBand::High))).is_none());
+    }
+
+    /// The brake's switch is `VICTORY_PACE_DSTORAGE` (pinned: docs and runs
+    /// name it).
+    #[test]
+    fn the_brakes_switch_is_victory_pace_dstorage() {
+        assert_eq!(PACE_SWITCH, "VICTORY_PACE_DSTORAGE");
     }
 
     /// A scheduler of our own with no workers, kept for the test process (a

@@ -131,15 +131,20 @@ DirectStorage starts requests by this band
 as before: compressed source in flight up to the title's staging buffer
 (32 MiB unless the title sets another). In High the requests running hold
 at most 8 MiB, never more than the title's buffer, and a request with no
-staging (a raw read, or one from memory) counts by its length, since it
-fills title memory at disk speed too. In Floor one request runs at a time.
+staging (a raw read, or one from memory) counts by its length, the larger
+of what it reads and what it writes, since it fills title memory at disk
+speed too. In Floor one request runs at a time.
 In every band a request starts when nothing else runs, so a large one still
 runs alone. A request held back is tried again at the next finish and, in
-High and Floor, every 20 ms, so it starts once the band eases. A request
-that has started is never held: closing a queue waits for those running, as
-before. Loads take longer, and a queue that fills up holds the title's next
-enqueue until a request finishes. `VICTORY_PACE_DSTORAGE=0` turns this
-brake off, as `VICTORY_PACE=0` does.
+High and Floor, every 20 ms, so it starts once the band eases. Each look
+that holds it back again adds one to `staging_waits` on the debug line
+`dstorage: last … s`, so in High and Floor that figure also grows with how
+long a request waits. A request that has started is never held: closing a
+queue waits for those running, as before. Loads take longer, and a queue
+that fills up holds the title's next enqueue until a request finishes.
+`VICTORY_PACE_DSTORAGE=0` turns this brake off, as `VICTORY_PACE=0` does,
+and so does a set `VICTORY_DSTORAGE_STAGING_MB` (any whole number, `0`
+included): a set staging value wins, and requests start as on a larger PC.
 
 Windows of title memory outside buffers go to the card's memory with no RAM
 side, up to 2048 MiB of them, while a fifth of the card's budget is free
