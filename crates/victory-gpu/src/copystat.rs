@@ -1348,6 +1348,12 @@ struct Pressure {
     /// The heap buffer pass's band and the window sweep's; `None` before it
     /// sampled one.
     bands: [Option<crate::host::RamBand>; 2],
+    /// The process band (`crate::pace`); `None` where it is not kept, or
+    /// before its first sample.
+    pace: Option<crate::pace::Band>,
+    /// The GPU heartbeat (`crate::host::heartbeat`): the last latency and
+    /// the largest since the last look, in µs; `None` when none runs.
+    heartbeat: Option<(u64, u64)>,
     /// DirectStorage: filled so far, requests running now.
     stream_filled: u64,
     stream_running: u64,
@@ -1391,6 +1397,17 @@ fn pressure_line(previous: &Pressure, now: &Pressure) -> String {
     let band = |band: Option<crate::host::RamBand>| {
         band.map_or("unsampled".to_owned(), |b| format!("{b:?}"))
     };
+    let pace = now
+        .pace
+        .map_or("unsampled".to_owned(), |b| format!("{b:?}"));
+    let heartbeat = match now.heartbeat {
+        Some((last, largest)) => format!(
+            "GPU heartbeat: last {:.1} ms, largest {:.1} ms",
+            last as f64 / 1000.0,
+            largest as f64 / 1000.0
+        ),
+        None => "GPU heartbeat: none".to_owned(),
+    };
     let card = match now.card {
         Some([budget, used, shared_budget, shared]) => format!(
             "the card: {} MB in use of a budget of {} MB, the PC's shared with it: {} MB in use of a \
@@ -1404,8 +1421,9 @@ fn pressure_line(previous: &Pressure, now: &Pressure) -> String {
     };
     format!(
         "memory, pressure: {} ms since the last look; the PC: {} MB free, {} MB left to commit; the \
-         process: {} MB private, {} MB in memory, {} page faults; {card}; RAM bands: heap buffer pass \
-         {}, window sweep {}; made in the interval: DirectStorage filled {} MB ({} requests running \
+         process: {} MB private, {} MB in memory, {} page faults; {card}; RAM bands: process {pace}, \
+         heap buffer pass {}, window sweep {}; {heartbeat}; made in the interval: DirectStorage \
+         filled {} MB ({} requests running \
          now); host pipelines made: {}; queued: {} ({} waiting now); textures picked by index: {} MB \
          staged; host textures: {} MB ({} MB alive); window and buffer copies: {} MB ({} MB alive); \
          upload buffers: {} MB (alive: {} MB of list scratch, {} MB of other list uploads); {} host \
@@ -1458,6 +1476,8 @@ fn pressure_now(began: std::time::Instant) -> Pressure {
             .and_then(|host| host.video_memory_groups())
             .map(|[own, shared]| [own[0], own[1], shared[0], shared[1]]),
         bands: BANDS_NOW.each_ref().map(|b| band_of(b.load(Relaxed))),
+        pace: crate::pace::traced_band(),
+        heartbeat: crate::host::heartbeat::heartbeat_latency_us(),
         stream_filled: STREAM_FILLED_SO_FAR.load(Relaxed),
         stream_running: STREAM_RUNNING_NOW.load(Relaxed),
         pipelines_made: so_far(&PIPELINES_MADE_SO_FAR),
@@ -1558,6 +1578,8 @@ mod pressure_tests {
             faults: 20,
             card: Some([12_000 * MB, 3_000 * MB, 7_900 * MB, 4_500 * MB]),
             bands: [Some(RamBand::High), Some(RamBand::Watch)],
+            pace: Some(crate::pace::Band::Floor),
+            heartbeat: Some((1_500, 612_000)),
             stream_filled: 164 * MB,
             stream_running: 3,
             pipelines_made: [2, 2, 3, 6],
@@ -1580,7 +1602,8 @@ mod pressure_tests {
             "20000 MB private, 9000 MB in memory, 30 page faults",
             "the card: 3000 MB in use of a budget of 12000 MB",
             "the PC's shared with it: 4500 MB in use of a budget of 7900 MB",
-            "heap buffer pass High, window sweep Watch",
+            "RAM bands: process Floor, heap buffer pass High, window sweep Watch",
+            "GPU heartbeat: last 1.5 ms, largest 612.0 ms",
             "DirectStorage filled 64 MB (3 requests running now)",
             "host pipelines made: 1 requested, 0 early, 0 slow, 2 screen",
             "queued: 0 requested, 3 early, 0 slow, 0 screen (25 waiting now)",
@@ -1602,9 +1625,10 @@ mod pressure_tests {
         let line = pressure_line(&Pressure::default(), &Pressure::default());
         assert!(line.contains("the card: no device yet"), "{line:?}");
         assert!(
-            line.contains("heap buffer pass unsampled, window sweep unsampled"),
+            line.contains("process unsampled, heap buffer pass unsampled, window sweep unsampled"),
             "{line:?}"
         );
+        assert!(line.contains("GPU heartbeat: none"), "{line:?}");
     }
 
     /// `VICTORY_PRESSURE_TRACE=0`: no trace and no thread.

@@ -332,6 +332,17 @@ fn sampled() -> Option<Band> {
     Band::from_bits(BAND.load(Ordering::Relaxed))
 }
 
+/// The process band for the pressure trace (`crate::copystat`): `None`
+/// where it is not kept, or before the thread's first sample. It never
+/// starts the thread.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn traced_band() -> Option<Band> {
+    if !pacing() {
+        return None;
+    }
+    Band::from_bits(BAND.load(Ordering::Relaxed))
+}
+
 /// Whether the process band is kept: where little RAM limits the budgets,
 /// unless `VICTORY_PACE=0`. Read once.
 pub(crate) fn pacing() -> bool {

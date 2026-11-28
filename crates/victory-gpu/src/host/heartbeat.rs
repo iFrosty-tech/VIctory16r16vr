@@ -102,7 +102,6 @@ static BEATS: Beats = Beats::new();
 /// and the largest since the previous call (which this resets; a heartbeat
 /// still waiting counts with what it has waited so far). `None` when no
 /// heartbeat runs: `VICTORY_GPU_HEARTBEAT=0`, or the device is gone.
-#[allow(dead_code)] // For the pressure line (the 16 GB plan's T17.1).
 pub(crate) fn heartbeat_latency_us() -> Option<(u64, u64)> {
     BEATS.latency_us()
 }
