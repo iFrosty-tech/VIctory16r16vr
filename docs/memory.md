@@ -71,8 +71,10 @@ levels and exit marks of the sweep's band (`crates/victory-gpu/src/host.rs`,
 `ram_band`, chained on its own output as the sweep chains it) and adds:
 
 - a trend: free RAM projected 1 s ahead from its fall over the last 200 ms;
-  under 2 GiB, High. A rise is not projected. The trend enters High only,
-  never Floor, so one large allocation never does;
+  under 2 GiB, High. A rise is not projected. Once in High or Floor, the
+  trend holds High until the projection reaches 2.5 GiB, so a projection
+  that hovers around 2 GiB does not flap between High and Watch. The trend
+  enters High only, never Floor, so one large allocation never does;
 - a fourth band above High, Floor: free RAM or commit headroom under 1 GiB.
   It goes back to High only after 500 ms with 1.5 GiB or more free and
   2 GiB or more of headroom.

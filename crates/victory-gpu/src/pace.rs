@@ -14,7 +14,9 @@
 //! and exit marks of `ram_band`, and adds
 //! - a trend: free RAM projected 1 s ahead from its fall over the last
 //!   200 ms; under 2 GiB, High. At 0.76 GB/s the 2 GiB level alone warns
-//!   some 2.5 s before free RAM runs out;
+//!   some 2.5 s before free RAM runs out. Once in High or Floor, the trend
+//!   holds High until the projection reaches 2.5 GiB, so a projection that
+//!   hovers around 2 GiB does not flap between High and Watch;
 //! - a fourth band above High, Floor: free RAM or commit headroom under
 //!   1 GiB. The trend never enters it, so one large allocation does not
 //!   (the user's choice). Back to High only after 500 ms with free RAM of
@@ -52,6 +54,10 @@ const TREND_SAMPLES: usize = 4;
 const AHEAD_MS: u64 = 1000;
 /// High below this much projected free RAM.
 const TREND_HIGH: u64 = 2 * GIB;
+/// In High or Floor, the trend holds High below this much projected free RAM
+/// (A18). In runs 14 and 15 the band changed between High and Watch every
+/// 200 to 250 ms while the projection hovered around 2 GiB (1.7 to 2.4 GiB).
+const TREND_EXIT: u64 = 2 * GIB + 512 * MIB;
 /// Floor below this much free RAM or this much commit headroom; the
 /// projection never enters Floor.
 const FLOOR_FREE: u64 = GIB;
@@ -198,7 +204,8 @@ fn projection(history: &[Option<(u64, u64)>; TREND_SAMPLES], now: u64, free: u64
 /// The band after a sample taken at `now`, in milliseconds: the highest of
 /// - the level, [`crate::host::ram_band`] chained on its own last output
 ///   (`Pace::level`), with its exit marks, as today's two readers;
-/// - High while the free RAM projected 1 s ahead is under 2 GiB;
+/// - High while the free RAM projected 1 s ahead is under 2 GiB, or under
+///   2.5 GiB once the band is High or Floor;
 /// - Floor while free RAM or commit headroom is under 1 GiB.
 ///
 /// Moves up are immediate. A move down waits until the band has lasted
@@ -214,9 +221,14 @@ fn pace_band(pace: &mut Pace, now: u64, s: Sample) -> Band {
     pace.level = crate::host::ram_band(
         pace.level, s.working, s.private, s.free, s.headroom, s.total, s.limit,
     );
+    let trend_mark = if pace.band >= Band::High {
+        TREND_EXIT
+    } else {
+        TREND_HIGH
+    };
     let wanted = if s.free < FLOOR_FREE || s.headroom < FLOOR_HEADROOM {
         Band::Floor
-    } else if projected < TREND_HIGH {
+    } else if projected < trend_mark {
         Band::High
     } else {
         Band::of(pace.level)
@@ -553,6 +565,50 @@ mod tests {
             feed(&mut pace, 0, 20 * GIB, &[GIB, GIB]),
             [Band::High, Band::High]
         );
+    }
+
+    /// Enters High by the trend alone: free RAM falls from 3 to 2.5 GiB in
+    /// 50 ms, so nothing is left a second ahead, while the level (2.5 GiB
+    /// free) stays Watch.
+    fn high_by_the_trend() -> Pace {
+        let mut pace = Pace::new();
+        let bands = feed(&mut pace, 0, 20 * GIB, &[3 * GIB, 2560 * M]);
+        assert_eq!(bands[1], Band::High, "{bands:?}");
+        pace
+    }
+
+    /// Once in High, the trend holds it while the projection is under
+    /// 2.5 GiB (A18), so a projection hovering around 2 GiB no longer flaps
+    /// between High and Watch (runs 14 and 15): free RAM steady at 2.2 GiB,
+    /// whose level is Watch, keeps High for a whole second.
+    #[test]
+    fn high_by_the_trend_holds_while_the_projection_is_under_2_5_gib() {
+        let mut pace = high_by_the_trend();
+        let held = feed(&mut pace, 100, 20 * GIB, &[2200 * M; 20]);
+        assert!(held.iter().all(|&b| b == Band::High), "{held:?}");
+    }
+
+    /// At 2.5 GiB projected the trend lets go: once the history is steady,
+    /// the band goes down to the level's Watch after its 200 ms dwell.
+    #[test]
+    fn high_by_the_trend_moves_down_at_2_5_gib_projected() {
+        let mut pace = high_by_the_trend();
+        let bands = feed(&mut pace, 100, 20 * GIB, &[2560 * M; 20]);
+        assert_eq!(bands.last(), Some(&Band::Watch), "{bands:?}");
+        let first = bands.iter().position(|&b| b == Band::Watch).unwrap();
+        assert!(
+            bands[first..].iter().all(|&b| b == Band::Watch),
+            "{bands:?}"
+        );
+    }
+
+    /// Entering High by the trend still needs a projection under 2 GiB: from
+    /// Watch, free RAM steady at 2.2 GiB stays Watch (pinned).
+    #[test]
+    fn watch_with_2_2_gib_projected_stays_watch() {
+        let mut pace = Pace::new();
+        let bands = feed(&mut pace, 0, 20 * GIB, &[2200 * M; 10]);
+        assert!(bands.iter().all(|&b| b == Band::Watch), "{bands:?}");
     }
 
     /// Floor goes back to High only after 500 ms of samples at or above its
