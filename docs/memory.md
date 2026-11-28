@@ -90,6 +90,22 @@ sample on their own. Each change logs a `memory, pace:` line (below), in
 every build. `VICTORY_PACE=0` starts no thread: each samples on its own, as
 on a larger PC, and every brake that reads this band is off.
 
+Fewer lists fly in the band's High and Floor
+(`crates/victory-gpu/src/host.rs`, `late_most_for`): a submission sent ahead
+waits, once lists in the air reach the most, until fewer are, because each
+holds its memory until it lands. The most is 64 in High and 16 in Floor
+instead of 256, and such a wait gives up after 250 ms and lets the next
+submission go, with more lists in the air; in Calm and Watch it is 256 and
+the wait lasts until fewer fly, as before. Until the band's first sample,
+it is as before. The `submissions sent ahead per frame` line gives the most
+at that moment (`… lists in the air`), and the line after it the time spent
+waiting for it per frame. A set `VICTORY_LATE_WAIT_LISTS=<n>` wins over the
+band; the 250 ms limit still applies in High and Floor. The limit is for the
+relay's second stage (the default) only: with `VICTORY_RELAY=1`, or without
+the relay, the most follows the band too, but a submission at the most still
+waits for everything in the air, with no limit. `VICTORY_PACE_SUBMIT=0`
+keeps 256 and the wait with no limit.
+
 Windows of title memory outside buffers go to the card's memory with no RAM
 side, up to 2048 MiB of them, while a fifth of the card's budget is free
 (`crates/victory-gpu/src/shadow.rs`, `window_card_only`). A refresh only notes

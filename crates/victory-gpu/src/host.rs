@@ -3212,11 +3212,185 @@ mod relay_tests {
 /// descriptor slots, upload
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before (run 45).
+///
+/// Where little RAM limits the budgets it follows the process RAM band
+/// (`crate::pace`, T17.9): at most 64 in High and 16 in Floor, so that
+/// fewer lists hold memory until they land while free RAM runs out; Calm
+/// and Watch as above. `VICTORY_PACE_SUBMIT=0` or `VICTORY_PACE=0` turns
+/// that off, and a set `VICTORY_LATE_WAIT_LISTS` wins over the band.
 fn late_most() -> usize {
-    static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+    late_pace().0
+}
+
+/// [`late_most`] where nothing sets it and no brake holds it lower.
+const LATE_MOST: usize = 256;
+/// [`late_most`] in the process RAM band's High and Floor (T17.9).
+const LATE_MOST_HIGH: usize = 64;
+const LATE_MOST_FLOOR: usize = 16;
+/// How long a wait for fewer lists in the air lasts in High and Floor
+/// before the submitting thread goes on anyway (T17.9).
+const LATE_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// For one submission, from one reading of the process RAM band: the most
+/// lists in the air ([`late_most`]), and how long a wait for fewer may last
+/// (`None`: until there are fewer, as before T17.9).
+fn late_pace() -> (usize, Option<std::time::Duration>) {
+    let band = crate::pace::brake("VICTORY_PACE_SUBMIT");
+    (late_most_for(band, late_most_set()), late_wait_within(band))
+}
+
+/// `VICTORY_LATE_WAIT_LISTS` as set (at least 1), read once: `None` when it
+/// is not set or not a number.
+fn late_most_set() -> Option<usize> {
+    static SET: OnceLock<Option<usize>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse::<usize>().ok()).map(|n| n.max(1))
     })
+}
+
+/// [`late_most`] for the band of the submission brake (`band`, from
+/// `crate::pace::brake`: `None` where it does not hold) and
+/// `VICTORY_LATE_WAIT_LISTS` as set (`set`): a set value wins; else 64 in
+/// High, 16 in Floor and 256 otherwise.
+fn late_most_for(band: Option<crate::pace::Band>, set: Option<usize>) -> usize {
+    use crate::pace::Band;
+    match (set, band) {
+        (Some(set), _) => set,
+        (None, Some(Band::Floor)) => LATE_MOST_FLOOR,
+        (None, Some(Band::High)) => LATE_MOST_HIGH,
+        (None, _) => LATE_MOST,
+    }
+}
+
+/// How long a wait for fewer lists in the air may last, for the band of
+/// the submission brake (`band`, as [`late_most_for`]'s): 250 ms in High
+/// and Floor; elsewhere, and with no brake, no limit.
+fn late_wait_within(band: Option<crate::pace::Band>) -> Option<std::time::Duration> {
+    band.filter(|&band| band >= crate::pace::Band::High).map(|_| LATE_GIVE_UP)
+}
+
+/// Waits on `moved` until `done` says so of what `guard` guards, looked at
+/// each time `moved` is told; with `within`, at most that long. Gives the
+/// guard back, and whether `done` said so (`false`: it gave up).
+fn wait_until<'a, T>(
+    moved: &std::sync::Condvar,
+    mut guard: std::sync::MutexGuard<'a, T>,
+    done: impl Fn(&T) -> bool,
+    within: Option<std::time::Duration>,
+) -> (std::sync::MutexGuard<'a, T>, bool) {
+    let until = within.map(|within| std::time::Instant::now() + within);
+    while !done(&guard) {
+        let Some(until) = until else {
+            guard = moved.wait(guard).unwrap_or_else(|e| e.into_inner());
+            continue;
+        };
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return (guard, false);
+        }
+        guard = moved.wait_timeout(guard, left).unwrap_or_else(|e| e.into_inner()).0;
+    }
+    (guard, true)
+}
+
+#[cfg(test)]
+mod late_most_tests {
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    use super::{LATE_MOST, late_most_for, late_wait_within, wait_until};
+    use crate::pace::Band;
+
+    /// Where the brake holds (T17.9): at most 64 lists in the air in High
+    /// and 16 in Floor.
+    #[test]
+    fn high_and_floor_hold_fewer_lists_in_the_air() {
+        assert_eq!(late_most_for(Some(Band::High), None), 64);
+        assert_eq!(late_most_for(Some(Band::Floor), None), 16);
+    }
+
+    /// A set `VICTORY_LATE_WAIT_LISTS` wins over the band.
+    #[test]
+    fn a_set_number_of_lists_wins_over_the_band() {
+        assert_eq!(late_most_for(Some(Band::High), Some(200)), 200);
+        assert_eq!(late_most_for(Some(Band::Floor), Some(128)), 128);
+    }
+
+    /// In High and Floor a wait for fewer lists in the air gives up after
+    /// 250 ms, and says so.
+    #[test]
+    fn in_high_and_floor_a_wait_gives_up_at_250_ms() {
+        let within = late_wait_within(Some(Band::High));
+        assert_eq!(within, Some(Duration::from_millis(250)));
+        assert_eq!(late_wait_within(Some(Band::Floor)), within);
+        // A landing that comes long after the limit, unless the wait gave
+        // up first and says so.
+        let landed = Arc::new((Mutex::new(false), Condvar::new()));
+        let (stop, stopped) = mpsc::channel::<()>();
+        let lander = {
+            let landed = Arc::clone(&landed);
+            std::thread::spawn(move || {
+                if stopped.recv_timeout(Duration::from_secs(5)).is_err() {
+                    *landed.0.lock().unwrap() = true;
+                    landed.1.notify_all();
+                }
+            })
+        };
+        let start = Instant::now();
+        let (guard, met) = wait_until(&landed.1, landed.0.lock().unwrap(), |landed| *landed, within);
+        let took = start.elapsed();
+        drop(guard);
+        let _ = stop.send(());
+        lander.join().unwrap();
+        assert!(!met, "the wait was met after {took:?} instead of giving up at 250 ms");
+        assert!(took >= Duration::from_millis(250), "the wait gave up after {took:?}");
+    }
+
+    /// Calm and Watch keep the number of lists of before (pinned).
+    #[test]
+    fn calm_and_watch_keep_the_lists_of_before() {
+        assert_eq!(LATE_MOST, 256);
+        for band in [Band::Calm, Band::Watch] {
+            assert_eq!(late_most_for(Some(band), None), 256);
+            assert_eq!(late_most_for(Some(band), Some(128)), 128);
+        }
+    }
+
+    /// Outside High and Floor a wait for fewer lists has no limit: it lasts
+    /// until it is met, past 250 ms (pinned).
+    #[test]
+    fn outside_high_and_floor_a_wait_lasts_until_it_is_met() {
+        for band in [None, Some(Band::Calm), Some(Band::Watch)] {
+            assert_eq!(late_wait_within(band), None);
+        }
+        let landed = Arc::new((Mutex::new(false), Condvar::new()));
+        let lander = {
+            let landed = Arc::clone(&landed);
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(400));
+                *landed.0.lock().unwrap() = true;
+                landed.1.notify_all();
+            })
+        };
+        let start = Instant::now();
+        let (guard, met) = wait_until(&landed.1, landed.0.lock().unwrap(), |landed| *landed, None);
+        let took = start.elapsed();
+        drop(guard);
+        lander.join().unwrap();
+        assert!(met);
+        assert!(took >= Duration::from_millis(400), "the wait ended after {took:?}");
+    }
+
+    /// With no brake (not pacing, `VICTORY_PACE_SUBMIT=0`, or no sample
+    /// yet): the lists of before, set or not, and a wait with no limit
+    /// (pinned).
+    #[test]
+    fn with_no_brake_the_lists_and_the_wait_are_as_before() {
+        assert_eq!(late_most_for(None, None), 256);
+        assert_eq!(late_most_for(None, Some(128)), 128);
+        assert_eq!(late_most_for(None, Some(1)), 1);
+        assert_eq!(late_wait_within(None), None);
+    }
 }
 
 /// Whether a submission with bottom-of-pipe writes may fly
@@ -4064,7 +4238,16 @@ fn late_threads() {
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
 fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
-    let mut line = line();
+    relay_wait_within(why, done, None);
+}
+
+/// [`relay_wait`], giving up after `within` when it is set, for a wait the
+/// caller may cut short: fewer lists in the air in the process RAM band's
+/// High and Floor ([`late_pace`]). Counted the same either way. Giving up
+/// only returns earlier: nothing is sent or landed here, so the order of
+/// sends and landings stays.
+fn relay_wait_within(why: usize, done: impl Fn(&Line) -> bool, within: Option<std::time::Duration>) {
+    let line = line();
     if done(&line) {
         return;
     }
@@ -4081,9 +4264,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
         WHY_FENCE => "waiting for landings: a blocking fence wait",
         _ => "waiting for landings: another reason",
     });
-    while !done(&line) {
-        line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
-    }
+    let (line, _) = wait_until(&LINE_LANDED, line, done, within);
     drop(line);
     stood(waiting);
     working(was_working);
@@ -5989,6 +6170,8 @@ impl Host {
         };
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        // One reading of the band for the count and the wait (T17.9).
+        let (most_lists, within) = late_pace();
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -6013,7 +6196,7 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
-            *flying >= late_most()
+            *flying >= most_lists
         };
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
@@ -6022,8 +6205,10 @@ impl Host {
         } else if sizes {
             self.settle(&mut submitted, WHY_READ);
         } else if most && relay_exact() {
-            // Until there are fewer, not until there are none.
-            relay_wait(WHY_MOST, |line| line.lists < late_most());
+            // Until there are fewer, not until there are none; in High and
+            // Floor at most 250 ms, then on with this submission's lists
+            // in the air (T17.9).
+            relay_wait_within(WHY_MOST, |line| line.lists < most_lists, within);
         } else if most {
             self.settle(&mut submitted, WHY_MOST);
         } else {
