@@ -12,12 +12,13 @@
 //! console's hardware runs them: in parallel, started in queue order,
 //! queues served by weighted round robin over their priorities (about 10x
 //! per level, counted in bytes), with at most the staging buffer's worth of
-//! compressed source in flight. Each request reads its source (a file or
-//! memory), inflates zlib data and/or unpacks BCPack data, and writes the
-//! destination (an address, or physical pages). Completion is what stays
-//! in order: a status entry is written once every request enqueued before
-//! it on its queue has finished, with the first failure (in queue order)
-//! since the previous status entry, or success.
+//! compressed source in flight; less where little RAM limits the budgets and
+//! the process RAM band is High or Floor (`admits`). Each request reads its
+//! source (a file or memory), inflates zlib data and/or unpacks BCPack
+//! data, and writes the destination (an address, or physical pages).
+//! Completion is what stays in order: a status entry is written once every
+//! request enqueued before it on its queue has finished, with the first
+//! failure (in queue order) since the previous status entry, or success.
 #![allow(non_snake_case)]
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
@@ -29,6 +30,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
+use victory_gpu::PaceBand;
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
@@ -547,6 +549,9 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
+    /// What running requests count against the RAM band's cap in High and
+    /// Floor ([`held_bytes`]): kept in every band, read only in those.
+    held: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Weighted round robin: each class's virtual time (bytes × cost), and
@@ -612,6 +617,7 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: STAGING,
+                    held: 0,
                     starved: false,
                     clock: [0; 3],
                     now: 0,
@@ -795,11 +801,8 @@ fn work(scheduler: &'static Scheduler) {
     let mut scratch = Scratch::default();
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
-            lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
-            continue;
-        };
-        drop(lanes);
+        let (guard, job) = next(scheduler, lanes, paced);
+        drop(guard);
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
@@ -820,6 +823,114 @@ fn work(scheduler: &'static Scheduler) {
             scheduler.work.notify_all();
         }
         scheduler.finished.notify_all();
+    }
+}
+
+/// Waits under the `lanes` lock until a read may start, and starts it, with
+/// the band `band` gives before each try ([`paced`] for the workers).
+///
+/// Each wait is a wait on `work`, which lets the lock go until it returns:
+/// submits, finishes, `queue` and `close_lane` go on meanwhile. Only this
+/// one lock is held, and the band is an atomic read. A request held back
+/// stays first in its lane. In High and Floor one is held back only while
+/// another runs (`admits`), whose finish wakes the workers; besides, they
+/// look again every 20 ms ([`idle_wait`]). Nothing waits once a read has
+/// started.
+fn next<'a>(
+    scheduler: &'a Scheduler,
+    mut lanes: MutexGuard<'a, Lanes>,
+    band: impl Fn() -> Option<PaceBand>,
+) -> (MutexGuard<'a, Lanes>, Job) {
+    loop {
+        let band = band();
+        if let Some(job) = lanes.start(band) {
+            return (lanes, job);
+        }
+        lanes = match idle_wait(band, lanes.starved) {
+            Some(timeout) => {
+                scheduler
+                    .work
+                    .wait_timeout(lanes, timeout)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0
+            }
+            None => scheduler
+                .work
+                .wait(lanes)
+                .unwrap_or_else(|e| e.into_inner()),
+        };
+    }
+}
+
+/// The brake's own switch (T17.8): `VICTORY_PACE_DSTORAGE=0` turns it off,
+/// as `VICTORY_PACE=0` turns off every brake.
+const PACE_SWITCH: &str = "VICTORY_PACE_DSTORAGE";
+/// The staging the requests running may hold in High (A16).
+const HIGH_STAGING: u64 = 8 << 20;
+/// How often a worker held back in High or Floor looks at the band again
+/// (A16).
+const BAND_LOOK: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// The process RAM band for the admission of requests (`admits`): `Some`
+/// only where little RAM limits the budgets, with neither `VICTORY_PACE` nor
+/// [`PACE_SWITCH`] at `0`, once the band was sampled. `None` keeps the
+/// admission from before.
+fn paced() -> Option<PaceBand> {
+    victory_gpu::pace_brake(PACE_SWITCH)
+}
+
+/// How long a worker that started nothing waits before it tries again: in
+/// High and Floor, with a request held back since the last finish
+/// (`held_back`, [`Lanes::starved`]), [`BAND_LOOK`], so a band that eases
+/// lets the request start with no finish to wake a worker. Otherwise until
+/// a submit, a finish or freed staging space wakes it, as before.
+fn idle_wait(band: Option<PaceBand>, held_back: bool) -> Option<std::time::Duration> {
+    let braking = matches!(band, Some(PaceBand::High | PaceBand::Floor));
+    (braking && held_back).then_some(BAND_LOOK)
+}
+
+/// Whether `request` may start now, the requests running holding `staged`
+/// bytes of staging and `held` bytes as [`held_bytes`] counts them, against
+/// the title's staging buffer, `title`.
+///
+/// Without the brake, and in Calm and Watch, as before: its compressed
+/// source must fit in what is left of the buffer. In High and Floor each
+/// request counts by [`held_bytes`], against [`staging_cap`]. In every band
+/// a request starts when nothing is held, so one larger than the cap still
+/// runs alone and none is held back for good.
+fn admits(
+    band: Option<PaceBand>,
+    title: u64,
+    (staged, held): (u64, u64),
+    request: &Request,
+) -> bool {
+    let (taken, wants) = match band {
+        None | Some(PaceBand::Calm | PaceBand::Watch) => (staged, staging_bytes(request)),
+        Some(PaceBand::High | PaceBand::Floor) => (held, held_bytes(request)),
+    };
+    taken == 0 || taken + wants <= staging_cap(band, title)
+}
+
+/// The staging cap for the band: the title's (`title`) without the brake
+/// and in Calm and Watch; in High [`HIGH_STAGING`], never more than the
+/// title's; in Floor none, so a request starts only when nothing runs: one
+/// at a time.
+fn staging_cap(band: Option<PaceBand>, title: u64) -> u64 {
+    match band {
+        None | Some(PaceBand::Calm | PaceBand::Watch) => title,
+        Some(PaceBand::High) => title.min(HIGH_STAGING),
+        Some(PaceBand::Floor) => 0,
+    }
+}
+
+/// What a running request counts against the cap in High and Floor: its
+/// staging bytes, or for one with none (a raw read, a memory source) its
+/// length, as `start` measures it, since it too fills title memory at disk
+/// speed. At least 1, so that nothing held means nothing running.
+fn held_bytes(request: &Request) -> u64 {
+    match staging_bytes(request) {
+        0 => u64::from(request.destination_size.max(request.source_size)).max(1),
+        staging => staging,
     }
 }
 
@@ -859,8 +970,9 @@ impl Lanes {
 
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
-    /// has room for it (or nothing else holds any).
-    fn start(&mut self) -> Option<Job> {
+    /// has room for it (or nothing else holds any), as the RAM band `band`
+    /// allows ([`admits`]).
+    fn start(&mut self, band: Option<PaceBand>) -> Option<Job> {
         let busy = || self.lanes.iter().filter(|(_, l)| !l.reads.is_empty());
         let (_, class) = busy().map(|(_, l)| (self.clock[l.class], l.class)).min()?;
         let (_, _, id) = busy()
@@ -870,7 +982,7 @@ impl Lanes {
         let lane = self.lanes.get_mut(&id)?;
         let &(seq, Read { request, note }) = lane.reads.front()?;
         let staging = staging_bytes(&request);
-        if self.staged > 0 && self.staged + staging > self.staging {
+        if !admits(band, self.staging, (self.staged, self.held), &request) {
             self.starved = true;
             self.refused += 1;
             return None;
@@ -878,6 +990,7 @@ impl Lanes {
         lane.reads.pop_front();
         lane.running.insert(seq);
         self.staged += staging;
+        self.held += held_bytes(&request);
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
         self.now = self.clock[class];
         self.clock[class] += size * COST[class];
@@ -894,6 +1007,7 @@ impl Lanes {
 
     fn finish(&mut self, job: &Job, result: Result<(), HRESULT>) {
         self.staged -= job.staging;
+        self.held -= held_bytes(&job.request);
         if let Some(lane) = self.lanes.get_mut(&job.lane) {
             lane.running.remove(&job.seq);
             if let Err(hr) = result {
@@ -2289,6 +2403,7 @@ mod tests {
             next_seq: 0,
             staged: 0,
             staging,
+            held: 0,
             starved: false,
             clock: [0; 3],
             now: 0,
@@ -2322,7 +2437,7 @@ mod tests {
         (0..3).for_each(|id| l.submit(id, false));
         let mut started = [0u32; 3];
         for _ in 0..330 {
-            let job = l.start().unwrap();
+            let job = l.start(None).unwrap();
             started[job.lane as usize] += 1;
             l.finish(&job, Ok(()));
         }
@@ -2340,18 +2455,244 @@ mod tests {
         read(&mut l, 0, ZLIB, 60);
         read(&mut l, 0, 0, 1000); // raw: straight to its destination
         l.submit(0, false);
-        let first = l.start().unwrap();
-        assert!(l.start().is_none(), "60 + 60 > 100");
+        let first = l.start(None).unwrap();
+        assert!(l.start(None).is_none(), "60 + 60 > 100");
         l.finish(&first, Ok(()));
-        let second = l.start().unwrap();
-        let raw = l.start().unwrap();
+        let second = l.start(None).unwrap();
+        let raw = l.start(None).unwrap();
         assert_eq!((second.staging, raw.staging), (60, 0));
         // Alone, a request larger than the buffer still runs.
         read(&mut l, 0, ZLIB, 500);
         l.submit(0, false);
-        assert!(l.start().is_none());
+        assert!(l.start(None).is_none());
         l.finish(&second, Ok(()));
-        assert!(l.start().is_some());
+        assert!(l.start(None).is_some());
+    }
+
+    const MIB: u32 = 1 << 20;
+
+    /// The band brake (T17.8) in High: the requests running hold 8 MiB at
+    /// most, so a second 16 MiB request waits while 8 MiB are staged.
+    #[test]
+    fn in_high_a_second_16_mib_request_waits_while_8_mib_are_staged() {
+        let high = Some(PaceBand::High);
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read(&mut l, 0, ZLIB, 8 * MIB);
+        read(&mut l, 0, ZLIB, 16 * MIB);
+        l.submit(0, false);
+        let first = l.start(high).unwrap();
+        assert!(l.start(high).is_none(), "8 + 16 MiB > 8 MiB");
+        l.finish(&first, Ok(()));
+        assert!(l.start(high).is_some(), "alone, it starts");
+    }
+
+    /// In High a request with no staging bytes (a raw read) counts by its
+    /// length against the 8 MiB.
+    #[test]
+    fn in_high_a_request_with_no_staging_counts_by_its_length() {
+        let high = Some(PaceBand::High);
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read(&mut l, 0, 0, 2 * MIB);
+        read(&mut l, 0, 0, 4 * MIB);
+        read(&mut l, 0, 0, 4 * MIB);
+        l.submit(0, false);
+        let jobs = [l.start(high).unwrap(), l.start(high).unwrap()];
+        assert!(l.start(high).is_none(), "2 + 4 + 4 MiB > 8 MiB");
+        l.finish(&jobs[0], Ok(()));
+        assert!(l.start(high).is_some(), "4 + 4 MiB fit");
+    }
+
+    /// High never raises the title's staging buffer when it is smaller than
+    /// 8 MiB.
+    #[test]
+    fn in_high_a_smaller_title_buffer_stays() {
+        let high = Some(PaceBand::High);
+        let mut l = lanes(u64::from(4 * MIB));
+        l.lanes.insert(0, Lane::new(0, 64));
+        read(&mut l, 0, ZLIB, 2 * MIB);
+        read(&mut l, 0, ZLIB, 3 * MIB);
+        l.submit(0, false);
+        let _first = l.start(high).unwrap();
+        assert!(l.start(high).is_none(), "2 + 3 MiB > 4 MiB");
+    }
+
+    /// In Floor one request runs at a time, whatever its size.
+    #[test]
+    fn in_floor_any_second_request_waits() {
+        let floor = Some(PaceBand::Floor);
+        let mut l = lanes(STAGING);
+        l.lanes.insert(0, Lane::new(0, 64));
+        read(&mut l, 0, 0, 4096);
+        read(&mut l, 0, MEMORY_SOURCE | ZLIB, 4096);
+        read(&mut l, 0, ZLIB, 4096);
+        l.submit(0, false);
+        for _ in 0..3 {
+            let job = l.start(floor).unwrap();
+            assert!(l.start(floor).is_none(), "one at a time");
+            l.finish(&job, Ok(()));
+        }
+    }
+
+    /// With nothing running, one request always starts, in every band and
+    /// without the brake, even one larger than any cap.
+    #[test]
+    fn a_request_starts_whenever_nothing_runs() {
+        let bands = [
+            None,
+            Some(PaceBand::Calm),
+            Some(PaceBand::Watch),
+            Some(PaceBand::High),
+            Some(PaceBand::Floor),
+        ];
+        for band in bands {
+            for options in [ZLIB, 0] {
+                let mut l = lanes(STAGING);
+                l.lanes.insert(0, Lane::new(0, 64));
+                read(&mut l, 0, options, 64 * MIB);
+                l.submit(0, false);
+                assert!(l.start(band).is_some(), "{band:?} {options:x}");
+            }
+        }
+    }
+
+    /// Calm and Watch keep the title's staging buffer and count compressed
+    /// source only, as without the brake (pinned).
+    #[test]
+    fn calm_and_watch_start_requests_as_without_the_brake() {
+        for band in [None, Some(PaceBand::Calm), Some(PaceBand::Watch)] {
+            let mut l = lanes(STAGING);
+            l.lanes.insert(0, Lane::new(0, 64));
+            read(&mut l, 0, ZLIB, 8 * MIB);
+            read(&mut l, 0, ZLIB, 16 * MIB);
+            read(&mut l, 0, 0, 64 * MIB); // raw: no staging
+            read(&mut l, 0, ZLIB, 16 * MIB);
+            l.submit(0, false);
+            let first = l.start(band).unwrap();
+            assert!(l.start(band).is_some(), "{band:?}: 8 + 16 MiB fit in 32");
+            assert!(
+                l.start(band).is_some(),
+                "{band:?}: a raw read takes no staging"
+            );
+            assert!(l.start(band).is_none(), "{band:?}: 24 + 16 MiB > 32");
+            l.finish(&first, Ok(()));
+            assert!(l.start(band).is_some(), "{band:?}: 16 + 16 MiB fit in 32");
+        }
+    }
+
+    /// A worker held back in High or Floor tries again every 20 ms, so the
+    /// band easing starts the request with no finish to wake it.
+    #[test]
+    fn a_worker_held_back_in_high_or_floor_looks_again_after_20_ms() {
+        for band in [PaceBand::High, PaceBand::Floor] {
+            assert_eq!(
+                idle_wait(Some(band), true),
+                Some(Duration::from_millis(20)),
+                "{band:?}"
+            );
+            assert_eq!(
+                idle_wait(Some(band), false),
+                None,
+                "{band:?}: nothing held back"
+            );
+        }
+    }
+
+    /// Without the brake, and in Calm and Watch, an idle worker waits until a
+    /// submit, a finish or freed staging space wakes it, as before (pinned).
+    #[test]
+    fn elsewhere_an_idle_worker_waits_to_be_woken() {
+        for band in [None, Some(PaceBand::Calm), Some(PaceBand::Watch)] {
+            for held_back in [false, true] {
+                assert_eq!(idle_wait(band, held_back), None, "{band:?} {held_back}");
+            }
+        }
+    }
+
+    /// A scheduler of our own with no workers, kept for the test process (a
+    /// worker thread that a failed test leaves waiting never ends it early).
+    fn test_scheduler(staging: u64) -> &'static Scheduler {
+        Box::leak(Box::new(Scheduler {
+            lanes: Mutex::new(lanes(staging)),
+            work: Condvar::new(),
+            finished: Condvar::new(),
+        }))
+    }
+
+    /// A worker's wait (`next`) in Floor: the second read waits while the
+    /// first runs, then starts once the band eases, with no notify.
+    #[test]
+    fn a_request_held_by_the_band_starts_when_the_band_eases() {
+        let scheduler = test_scheduler(STAGING);
+        let _first = {
+            let mut l = scheduler.lock();
+            l.lanes.insert(0, Lane::new(0, 64));
+            read(&mut l, 0, 0, 4096);
+            read(&mut l, 0, 0, 4096);
+            l.submit(0, false);
+            l.start(None).unwrap()
+        };
+        let eased: &'static AtomicBool = Box::leak(Box::new(AtomicBool::new(false)));
+        let band = move || {
+            Some(if eased.load(Ordering::Relaxed) {
+                PaceBand::Calm
+            } else {
+                PaceBand::Floor
+            })
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (_lanes, job) = next(scheduler, scheduler.lock(), band);
+            let _ = tx.send(job.seq);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "held while Floor"
+        );
+        eased.store(true, Ordering::Relaxed);
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(1),
+            "started once Calm"
+        );
+    }
+
+    /// Without the brake a held request waits for a finish to wake its
+    /// worker, as before (pinned).
+    #[test]
+    fn without_the_brake_a_held_request_waits_for_a_finish() {
+        let scheduler = test_scheduler(100);
+        let first = {
+            let mut l = scheduler.lock();
+            l.lanes.insert(0, Lane::new(0, 64));
+            read(&mut l, 0, ZLIB, 60);
+            read(&mut l, 0, ZLIB, 60);
+            l.submit(0, false);
+            l.start(None).unwrap()
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (_lanes, job) = next(scheduler, scheduler.lock(), || None);
+            let _ = tx.send(job.seq);
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_millis(150)).is_err(),
+            "60 + 60 > 100"
+        );
+        {
+            // As a worker that finishes.
+            let mut l = scheduler.lock();
+            l.finish(&first, Ok(()));
+            if std::mem::take(&mut l.starved) {
+                scheduler.work.notify_all();
+            }
+        }
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(1),
+            "started by the finish"
+        );
     }
 
     #[test]
@@ -2373,7 +2714,7 @@ mod tests {
             entry.store(E_PENDING, Ordering::Release);
         }
         l.submit(0, false);
-        let jobs: Vec<Job> = (0..3).map(|_| l.start().unwrap()).collect();
+        let jobs: Vec<Job> = (0..3).map(|_| l.start(None).unwrap()).collect();
         // The last read and the first finish; the second then fails.
         l.finish(&jobs[2], Ok(()));
         l.finish(&jobs[0], Ok(()));

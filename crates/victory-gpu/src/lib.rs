@@ -110,6 +110,14 @@ mod texback;
 
 #[cfg(windows)]
 pub use host::on_failure;
+/// The process RAM band for a brake of T17 in another crate (DirectStorage's
+/// admission): `pace_brake("VICTORY_PACE_…")` gives `Some` only where little
+/// RAM limits the budgets, with neither `VICTORY_PACE` nor the brake's own
+/// switch at `0`, once the band was sampled; with `None` the caller keeps its
+/// path from before. Past its first call, which reads the switches and starts
+/// the sampling thread, it reads atomics only and takes no lock.
+#[cfg(windows)]
+pub use pace::{Band as PaceBand, brake as pace_brake};
 
 /// Whether `switch` is on now, if it is one of those `VICTORY_AB` turns on and
 /// off while the title runs (`ab`).

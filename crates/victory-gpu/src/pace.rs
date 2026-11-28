@@ -72,7 +72,7 @@ const DWELL_MS: u64 = 200;
 
 /// RAM pressure, lowest first: `band >= Band::High` reads "High or Floor".
 #[derive(Clone, Copy, Debug, Eq, PartialEq, PartialOrd, Ord)]
-pub(crate) enum Band {
+pub enum Band {
     Calm,
     Watch,
     High,
@@ -397,8 +397,7 @@ pub(crate) fn band() -> Band {
 /// (`VICTORY_PACE_PIPELINES` and the like): `Some` only where pacing, with
 /// the brake's switch not `0` (read once per name), once the thread has
 /// sampled; `None` otherwise, and the caller keeps its path from before.
-#[allow(dead_code)] // For the brakes of T17.4 on.
-pub(crate) fn brake(switch: &str) -> Option<Band> {
+pub fn brake(switch: &str) -> Option<Band> {
     brake_for(pacing(), || brake_on(switch), sampled)
 }
 
@@ -417,7 +416,6 @@ fn brake_for(
 }
 
 /// Whether a brake's switch is on (not `0`), read once per name.
-#[allow(dead_code)] // For the brakes of T17.4 on.
 fn brake_on(switch: &str) -> bool {
     static READ: [OnceLock<(String, bool)>; 16] = [const { OnceLock::new() }; 16];
     read_once(

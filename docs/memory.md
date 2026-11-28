@@ -126,6 +126,21 @@ The `textures picked by index: none new in the Floor RAM band` line says,
 once, that it held some. `VICTORY_PACE_TEXTURES=0` turns this brake off
 alone.
 
+DirectStorage starts requests by this band
+(`crates/victory-hle/src/modules/dstorage.rs`, `admits`). In Calm and Watch,
+as before: compressed source in flight up to the title's staging buffer
+(32 MiB unless the title sets another). In High the requests running hold
+at most 8 MiB, never more than the title's buffer, and a request with no
+staging (a raw read, or one from memory) counts by its length, since it
+fills title memory at disk speed too. In Floor one request runs at a time.
+In every band a request starts when nothing else runs, so a large one still
+runs alone. A request held back is tried again at the next finish and, in
+High and Floor, every 20 ms, so it starts once the band eases. A request
+that has started is never held: closing a queue waits for those running, as
+before. Loads take longer, and a queue that fills up holds the title's next
+enqueue until a request finishes. `VICTORY_PACE_DSTORAGE=0` turns this
+brake off, as `VICTORY_PACE=0` does.
+
 Windows of title memory outside buffers go to the card's memory with no RAM
 side, up to 2048 MiB of them, while a fifth of the card's budget is free
 (`crates/victory-gpu/src/shadow.rs`, `window_card_only`). A refresh only notes
