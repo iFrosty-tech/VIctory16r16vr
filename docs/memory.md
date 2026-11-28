@@ -82,7 +82,10 @@ levels and exit marks of the sweep's band (`crates/victory-gpu/src/host.rs`,
 Moves up are immediate; any move down waits 200 ms in the band. The heap
 pass and the sweep count Floor as High, their own rules stay, and a set
 `VICTORY_HEAP_PASS_MB` still wins; the heap pass's line names Floor
-`high`. Until the thread's first sample, they
+`high`. In Floor, though, the heap pass makes no new copies (a budget of 0,
+`budget_mb=0` on its line): slots whose copy is not there stay null and the
+next pass looks at them first; `VICTORY_PACE_HEAP_PASS=0` keeps the High
+budget there. Until the thread's first sample, they
 sample on their own. Each change logs a `memory, pace:` line (below), in
 every build. `VICTORY_PACE=0` starts no thread: each samples on its own, as
 on a larger PC, and every brake that reads this band is off.

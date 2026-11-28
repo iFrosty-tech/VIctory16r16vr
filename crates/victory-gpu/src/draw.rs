@@ -672,16 +672,37 @@ impl BufferSweep {
 fn heap_pass_budget() -> (Option<u64>, Option<crate::host::RamBand>) {
     static ASKED: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     let asked = ASKED.get_or_init(|| std::env::var("VICTORY_HEAP_PASS_MB").ok());
-    let mut sampled = None;
-    let budget = pass_budget_for(
+    paced_pass_budget(
         asked.as_deref(),
         crate::residency::limited_host_ram(),
-        || {
-            let band = pass_band();
-            sampled = Some(band);
-            band
-        },
-    );
+        pass_band,
+        || crate::pace::brake("VICTORY_PACE_HEAP_PASS") == Some(crate::pace::Band::Floor),
+    )
+}
+
+/// [`pass_budget_for`], and the RAM band that chose the budget if one did.
+/// Where the band chose it, T17.6: in the process band's Floor (`floor`,
+/// asked only then: `pace::brake("VICTORY_PACE_HEAP_PASS")` is Floor), the
+/// pass makes no new copies, a budget of 0. Its slots whose copy is not there
+/// stay null and the next pass looks at them first (S8), so the pass adds no
+/// RAM while free RAM or commit headroom is under 1 GiB. A set
+/// `VICTORY_HEAP_PASS_MB` still wins, and `VICTORY_PACE_HEAP_PASS=0` or
+/// `VICTORY_PACE=0` keep the band's budget.
+fn paced_pass_budget(
+    asked: Option<&str>,
+    limited: bool,
+    band: impl FnOnce() -> crate::host::RamBand,
+    floor: impl FnOnce() -> bool,
+) -> (Option<u64>, Option<crate::host::RamBand>) {
+    let mut sampled = None;
+    let budget = pass_budget_for(asked, limited, || {
+        let band = band();
+        sampled = Some(band);
+        band
+    });
+    if sampled.is_some() && floor() {
+        return (Some(0), sampled);
+    }
     (budget, sampled)
 }
 
@@ -846,7 +867,7 @@ fn log_deferred(
 
 #[cfg(test)]
 mod heap_pass_budget_tests {
-    use super::{CopyBudget, pass_budget_for, with_deferred};
+    use super::{CopyBudget, paced_pass_budget, pass_budget_for, with_deferred};
     use crate::host::RamBand;
 
     const MIB: u64 = 1 << 20;
@@ -897,6 +918,53 @@ mod heap_pass_budget_tests {
         assert_eq!(pass_budget_for(Some("64"), true, floor), Some(64 * MIB));
         assert_eq!(pass_budget_for(Some("0"), true, floor), None);
         assert_eq!(pass_budget_for(None, false, floor), None);
+    }
+
+    /// In the process band's Floor a pass makes no new copies (T17.6): its
+    /// budget is 0, so each slot whose copy is not there yet is held back
+    /// and looked at first by the next pass, and a slot whose copy is there
+    /// is made as before.
+    #[test]
+    fn the_floor_band_gives_the_heap_pass_no_new_copies() {
+        let high = || RamBand::High;
+        assert_eq!(
+            paced_pass_budget(None, true, high, || true),
+            (Some(0), Some(RamBand::High))
+        );
+        assert_eq!(
+            paced_pass_budget(Some("many"), true, high, || true),
+            (Some(0), Some(RamBand::High))
+        );
+        let slots = [(1, false, MIB), (2, true, 0), (3, false, MIB)];
+        assert_eq!(pass(Some(0), &slots, Vec::new()), (vec![2], vec![1, 3]));
+    }
+
+    /// Out of Floor, with T17.6's brake off, the budget is the band's as
+    /// before; a set `VICTORY_HEAP_PASS_MB` wins and elsewhere there is no
+    /// cap, and in both the brake is not asked (pinned).
+    #[test]
+    fn out_of_floor_the_heap_pass_budget_is_unchanged() {
+        let bands = [RamBand::Calm, RamBand::Watch, RamBand::High];
+        for (band, mb) in bands.into_iter().zip([256, 128, 32]) {
+            assert_eq!(
+                paced_pass_budget(None, true, || band, || false),
+                (Some(mb * MIB), Some(band)),
+                "{band:?}"
+            );
+        }
+        let floor_asked = || -> bool { panic!("the Floor brake was asked") };
+        assert_eq!(
+            paced_pass_budget(Some("64"), true, || RamBand::High, floor_asked),
+            (Some(64 * MIB), None)
+        );
+        assert_eq!(
+            paced_pass_budget(Some("0"), true, || RamBand::High, floor_asked),
+            (None, None)
+        );
+        assert_eq!(
+            paced_pass_budget(None, false, || RamBand::High, floor_asked),
+            (None, None)
+        );
     }
 
     /// The heap pass takes the process band where there is one, without a
