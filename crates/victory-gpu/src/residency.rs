@@ -390,21 +390,31 @@ mod tests {
     /// The brake reads its own switch: no band with `VICTORY_PACE_TEXTURES=0`,
     /// with `VICTORY_PACE=0`, or where little RAM does not limit the budgets
     /// (a run with a switch at `0` checks that side); otherwise the process
-    /// band, once the sampler has sampled.
+    /// band, once the sampler has sampled. With the switch at `0` where
+    /// pacing, it waits for the sampler's first sample before it asks, so a
+    /// brake that ignored its switch would give a band and fail, whatever
+    /// test ran first.
     #[test]
     fn the_texture_brake_follows_its_switch() {
+        fn within_2_s(mut ready: impl FnMut() -> bool) -> bool {
+            (0..200).any(|_| {
+                ready() || {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    false
+                }
+            })
+        }
         assert_eq!(PACE_TEXTURES_SWITCH, "VICTORY_PACE_TEXTURES");
         let zero = std::env::var_os(PACE_TEXTURES_SWITCH).is_some_and(|v| v == "0");
         if zero || !crate::pace::pacing() {
+            if crate::pace::pacing() {
+                let sampled = within_2_s(|| crate::pace::shared_band().is_some());
+                assert!(sampled, "no band 2 s after the first ask");
+            }
             assert_eq!(texture_brake(), None);
             return;
         }
-        let known = (0..200).any(|_| {
-            texture_brake().is_some() || {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-                false
-            }
-        });
+        let known = within_2_s(|| texture_brake().is_some());
         assert!(known, "no band 2 s after the first ask");
     }
 
