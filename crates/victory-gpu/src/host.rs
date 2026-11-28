@@ -61,6 +61,10 @@ pub(crate) struct Host {
     /// no sampler heap ([`fallback_heaps`]).
     fallback_view: OnceLock<Option<ID3D12DescriptorHeap>>,
     fallback_sampler: OnceLock<Option<ID3D12DescriptorHeap>>,
+    /// Diagnostics: the GPU heartbeat on a copy queue of its own
+    /// ([`heartbeat`]; `VICTORY_GPU_HEARTBEAT=0`: none). It ends with the host.
+    #[cfg(feature = "diagnostics")]
+    _heartbeat: Option<heartbeat::Heartbeat>,
 }
 
 // SAFETY: D3D12 devices, queues, fences and descriptor heaps are
@@ -1251,6 +1255,8 @@ fn create() -> windows::core::Result<Host> {
                 "host D3D12 adapter"
             );
         }
+        #[cfg(feature = "diagnostics")]
+        let beat = heartbeat::from_env(&device);
         tracing::info!("host D3D12 device ready");
         Ok(Host {
             device,
@@ -1269,6 +1275,8 @@ fn create() -> windows::core::Result<Host> {
             adapter,
             fallback_view: OnceLock::new(),
             fallback_sampler: OnceLock::new(),
+            #[cfg(feature = "diagnostics")]
+            _heartbeat: beat,
         })
     }
 }
@@ -4402,6 +4410,8 @@ fn late_line(frames: f64) {
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
+#[cfg(feature = "diagnostics")]
+pub(crate) mod heartbeat;
 #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
 pub(crate) mod indirects;
 #[cfg(feature = "diagnostics")]
