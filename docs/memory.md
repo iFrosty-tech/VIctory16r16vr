@@ -110,6 +110,18 @@ The 250 ms limit is for the relay's second stage (the default) only: with
 a submission at the most still waits for everything in the air, with no
 limit. `VICTORY_PACE_SUBMIT=0` keeps 256 and the wait with no limit.
 
+A brake on textures picked by index reads the band
+(`crates/victory-gpu/src/residency.rs`, `prefetch_limit_for`;
+`crates/victory-gpu/src/resource.rs`, `picked_room`). The pass that stages
+them stages at most 32 MiB a frame in High and none in Floor; in Calm and
+Watch its budget is as before. In Floor it also makes no new host copy of
+one, as on a card with no room: the slots wait and show their texture later,
+grey or black meanwhile. Textures a draw binds are never held, nor those a
+draw of the title's bake picks, and a set `VICTORY_TEXTURE_STAGE_MB` still
+sets the budget. The `textures picked by index: none new in the Floor RAM
+band` line says, once, that it held some. `VICTORY_PACE_TEXTURES=0` turns
+this brake off alone.
+
 Windows of title memory outside buffers go to the card's memory with no RAM
 side, up to 2048 MiB of them, while a fifth of the card's budget is free
 (`crates/victory-gpu/src/shadow.rs`, `window_card_only`). A refresh only notes
@@ -313,6 +325,7 @@ the highest value seen for the process figures.
 | `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did; the process band's Floor shows as `high`, with `budget_mb=0`: no new copies in Floor, unless `VICTORY_PACE_HEAP_PASS=0`, which keeps High's budget). Such lines for many seconds in a row mean slots read as zeros that long. |
 | `memory, pace: the process RAM band changed` | In every build, where little RAM limits the budgets and not with `VICTORY_PACE=0`: once at the first sample (`from=unsampled`), then at each change of the process RAM band. The bands (`from`, `to`: `calm`, `watch`, `high` or `floor`), then free RAM (`free_mb`), commit headroom (`headroom_mb`), the working set (`working_mb`), private bytes (`private_mb`), the free RAM the trend projects 1 s ahead (`projected_mb`; free RAM when it does not fall) and, once the device is made, the PC's memory shared with the card in use (`shared_mb`: the in-use figure of the non-local group, as the `video memory as the system counts it` lines give it, asked at the change only). |
 | `memory, pace: a submission stopped waiting for fewer lists in the air after 250 ms` | In every build, where little RAM limits the budgets, in the process band's High or Floor, with the relay's second stage (not with `VICTORY_PACE_SUBMIT=0`, `VICTORY_PACE=0` or a set `VICTORY_LATE_WAIT_LISTS`): at most once a second, when a submission sent ahead stopped waiting for fewer lists in the air after 250 ms and went on (`crates/victory-gpu/src/host.rs`, `late_wait_for`). The lists in the air then (`lists`), the count it waited to go under (`most`: 64 in High, 16 in Floor) and the band (`band`). Lines every second mean the title's submissions wait up to 250 ms each, and lists pile up toward 256, where the wait has no limit again. |
+| `textures picked by index: none new in the Floor RAM band` | Once, the first time the brake on textures picked by index (`VICTORY_PACE_TEXTURES`) holds their new host copies back in the Floor band of the process RAM band, while the card has room. They wait and show their texture later. |
 | `GPU heartbeat on` | Once, when the device is made: every 100 ms a thread of ours sends a 4-byte copy and then a fence signal on a copy queue of its own, and times how long the fence takes to complete (`crates/victory-gpu/src/host/heartbeat.rs`). A heartbeat that waits is waited for, never skipped, so a stall is one long heartbeat. If its copy could not be made, the line is a warning and each heartbeat is an empty signal, which does not show a busy copy engine. |
 | `GPU heartbeat slow: ` | A heartbeat that waited 500 ms or more: one line as it passes 500 ms (`had not completed`), and one when it completes (`completed`, its full length). Each has the working set, private bytes, free RAM and commit headroom, and the card's and the shared memory in use against their budgets, at that moment. On this PC the copy takes 0.2 to 0.5 ms while the card has other work, 1.3 to 1.7 ms when it has none, and 8 to 15 ms with two other copy queues keeping the copy engine busy. So the line says the copy engine, or the system's memory manager feeding it, made a 4-byte copy wait that long: the first line's time minus the wait it gives is when the stall began, and the second says how long it lasted. |
 | `GPU heartbeat off` | The heartbeat ended: the device is gone (with how long the last heartbeat waited), or its signal could not be sent. |

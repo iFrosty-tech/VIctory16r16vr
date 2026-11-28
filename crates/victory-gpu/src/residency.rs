@@ -14,6 +14,7 @@
 //! their own ([`limited_host_ram`]; `VICTORY_RESIDENCY_LIMITED=0`: not), but
 //! for the bury lag (`host::bury_lag`), which stays 64, and the spare scratch
 //! (`host::spare_limit`), which stays 1 GiB.
+use crate::pace::Band;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
@@ -214,6 +215,38 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
+/// The most bytes of textures picked by index a frame stages in the High
+/// band of the brake on them ([`prefetch_limit_for`]).
+const HIGH_PREFETCH: u64 = 32 * MIB;
+
+/// The process band for the brake on textures picked by index (T17.5):
+/// [`crate::pace::brake`] with the brake's switch, `VICTORY_PACE_TEXTURES`.
+/// `None` where little RAM does not limit the budgets, with the switch or
+/// `VICTORY_PACE` at `0`, or before the band's first sample: the heap
+/// texture pass is then as it was.
+pub(crate) fn texture_brake() -> Option<Band> {
+    crate::pace::brake("VICTORY_PACE_TEXTURES")
+}
+
+/// [`prefetch_limit`] with the brake on textures picked by index (T17.5),
+/// `band` from [`texture_brake`]: no band, Calm and Watch give it as it
+/// is; High at most [`HIGH_PREFETCH`] a frame; Floor nothing.
+pub(crate) fn prefetch_limit_for(
+    band: Option<Band>,
+    bytes: u64,
+    pressure: bool,
+    critical: bool,
+    limited: bool,
+    staging: u64,
+) -> u64 {
+    let limit = prefetch_limit(bytes, pressure, critical, limited, staging);
+    match band {
+        Some(Band::Floor) => 0,
+        Some(Band::High) => limit.min(HIGH_PREFETCH),
+        Some(Band::Calm | Band::Watch) | None => limit,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +286,75 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, false, false, 0), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
+    }
+
+    /// T17.5: in the High band a frame stages at most 32 MiB of textures
+    /// picked by index; less where the limit was already lower.
+    #[test]
+    fn prefetch_in_the_high_band_is_at_most_32_mib_a_frame() {
+        let high = |bytes, pressure, critical, staging| {
+            prefetch_limit_for(Some(Band::High), bytes, pressure, critical, true, staging)
+        };
+        assert_eq!(high(384 << 20, false, false, 0), 32 << 20);
+        assert_eq!(high(512 << 20, true, false, 0), 32 << 20);
+        assert_eq!(high(512 << 20, false, false, 2 * GIB), 32 << 20);
+        assert_eq!(high(512 << 20, true, true, 0), 16 << 20);
+        assert_eq!(high(8 << 20, false, false, 0), 8 << 20);
+    }
+
+    /// T17.5: in the Floor band a frame stages no texture picked by index.
+    #[test]
+    fn prefetch_in_the_floor_band_is_nothing() {
+        for (bytes, pressure, critical) in [
+            (384 << 20, false, false),
+            (512 << 20, true, false),
+            (512 << 20, true, true),
+            (1, false, false),
+        ] {
+            let limit = prefetch_limit_for(Some(Band::Floor), bytes, pressure, critical, true, 0);
+            assert_eq!(limit, 0, "{bytes}");
+        }
+    }
+
+    /// Calm and Watch, and no band (not pacing, `VICTORY_PACE_TEXTURES=0`,
+    /// `VICTORY_PACE=0`, or before the first sample), keep the limit as it was.
+    #[test]
+    fn prefetch_in_calm_or_watch_or_without_a_band_is_as_before() {
+        let pressures = [(false, false), (true, false), (true, true), (false, true)];
+        let stagings = [(false, 0), (true, GIB - 1), (true, GIB), (false, 2 * GIB)];
+        for band in [None, Some(Band::Calm), Some(Band::Watch)] {
+            for bytes in [0, 8 << 20, 192 << 20, 512 << 20] {
+                for (pressure, critical) in pressures {
+                    for (limited, staging) in stagings {
+                        assert_eq!(
+                            prefetch_limit_for(band, bytes, pressure, critical, limited, staging),
+                            prefetch_limit(bytes, pressure, critical, limited, staging),
+                            "{band:?} {bytes} {pressure} {critical} {limited} {staging}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// The brake reads its own switch: no band with `VICTORY_PACE_TEXTURES=0`,
+    /// with `VICTORY_PACE=0`, or where little RAM does not limit the budgets
+    /// (a run with a switch at `0` checks that side); otherwise the process
+    /// band, once the sampler has sampled.
+    #[test]
+    fn the_texture_brake_follows_its_switch() {
+        let zero = std::env::var_os("VICTORY_PACE_TEXTURES").is_some_and(|v| v == "0");
+        if zero || !crate::pace::pacing() {
+            assert_eq!(texture_brake(), None);
+            return;
+        }
+        let known = (0..200).any(|_| {
+            texture_brake().is_some() || {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                false
+            }
+        });
+        assert!(known, "no band 2 s after the first ask");
     }
 
     #[test]

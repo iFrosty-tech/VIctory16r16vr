@@ -1753,6 +1753,19 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     }
 }
 
+/// [`room`] (`card`) for the heap texture pass (`draw.rs` `heap_textures`),
+/// with the brake on textures picked by index (T17.5; `band` from
+/// `crate::residency::texture_brake`): in the Floor band no new host copy
+/// of one is made, whatever the card has; the slots wait, as on a full
+/// card, and show their texture later. Not for a draw of the title's bake
+/// (`bake`), which bakes what it finds once, for the run. The other callers
+/// of [`room`] (textures a draw binds, their levels on demand) keep it as
+/// it is.
+#[cfg(any(windows, test))]
+pub(crate) fn picked_room(card: bool, band: Option<crate::pace::Band>, bake: bool) -> bool {
+    card && (bake || band != Some(crate::pace::Band::Floor))
+}
+
 /// The bytes of the card's memory the texture queue leaves free for
 /// render targets and other host copies the host itself writes that are
 /// not made yet: `VICTORY_CARD_ROOM_FOR_TARGETS_MB` (3,072; 0: none, as
@@ -4600,6 +4613,31 @@ float4 lit() : SV_Target { return 1.0; }
         assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
         assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+    }
+
+    /// T17.5: in the Floor band the heap texture pass makes no new host
+    /// copy of a texture picked by index, whatever room the card has.
+    #[test]
+    fn the_floor_band_refuses_new_textures_picked_by_index() {
+        use crate::pace::Band;
+        assert!(!picked_room(true, Some(Band::Floor), false));
+        assert!(!picked_room(false, Some(Band::Floor), false));
+    }
+
+    /// Outside the Floor band, with no band (not pacing, or a switch at
+    /// `0`), and for a draw of the title's bake, the card alone decides, as
+    /// before.
+    #[test]
+    fn outside_the_floor_band_the_card_alone_decides() {
+        use crate::pace::Band;
+        for card in [true, false] {
+            for band in [None, Some(Band::Calm), Some(Band::Watch), Some(Band::High)] {
+                for bake in [false, true] {
+                    assert_eq!(picked_room(card, band, bake), card, "{band:?} {bake}");
+                }
+            }
+            assert_eq!(picked_room(card, Some(Band::Floor), true), card);
+        }
     }
 
     /// A placed texture viewed from a later level has a host copy of that

@@ -2792,15 +2792,26 @@ impl State {
         // makes room again: so the slots are still looked at (the pass
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
-        let mut room = crate::resource::room(memory);
+        // With the brake on textures picked by index (T17.5; `brake`: the
+        // process band where little RAM limits the budgets, else `None` and
+        // the pass as before), none are made in the Floor band either
+        // (`resource::picked_room`), but for a draw of the title's bake.
+        let brake = crate::residency::texture_brake();
+        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        let card = crate::resource::room(memory);
+        let mut room = crate::resource::picked_room(card, brake, required);
         // Bytes uploaded by this pass since the card was last asked
         // whether it has room: asked again every 32 MiB (a pass may upload
         // 192 MB and more, and one asking a pass let the queue run some
         // 400 MB past its line while the world loaded: run 193).
         let mut since_asked = 0u64;
-        if !room {
+        if !card {
             HEAP_TEXTURES_FULL.fetch_add(1, Ordering::Relaxed);
             once!("textures picked by index: the card has no room for more; they wait");
+        } else if !room {
+            once!(
+                "textures picked by index: none new in the Floor RAM band; they wait (VICTORY_PACE_TEXTURES=0: as before)"
+            );
         }
         let mut refused = 0;
         // Room again: the slots held back while the card was full are due
@@ -2841,7 +2852,7 @@ impl State {
         // Where the card's memory is, and what the due slots would need
         // (`VICTORY_CARD_ACCOUNTING=1`; a line when the card first has no
         // room, and every five seconds after it).
-        Self::card_accounting(heap, host, frame, room);
+        Self::card_accounting(heap, host, frame, card);
         // The frames in about four seconds, between 16 and 256: how long a
         // slot with nothing to upload waits at most for its next look. In
         // frames alone it was 120: four minutes at the opening cutscene's
@@ -2894,12 +2905,13 @@ impl State {
         };
         // (`VICTORY_RESIDENCY=1`, codec-d/cool_fox: the frame's ceiling while
         // the system is short of memory, after the catch-up and early budgets;
-        // not for a bake, which samples its textures at once.)
-        let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
+        // not for a bake, which samples its textures at once.) The brake on
+        // textures picked by index sets it by the band (T17.5).
         let bytes_at_most = if required || asked.is_some() {
             bytes_at_most
         } else {
-            crate::residency::prefetch_limit(
+            crate::residency::prefetch_limit_for(
+                brake,
                 bytes_at_most,
                 crate::residency::pressured(),
                 crate::residency::critical_commit(),
@@ -3243,7 +3255,11 @@ impl State {
             since_asked += bytes;
             if room && since_asked >= 32 << 20 {
                 since_asked = 0;
-                room = crate::resource::room(crate::host::host().and_then(|h| h.video_memory()));
+                room = crate::resource::picked_room(
+                    crate::resource::room(crate::host::host().and_then(|h| h.video_memory())),
+                    crate::residency::texture_brake(),
+                    required,
+                );
             }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
