@@ -37,7 +37,9 @@ Route for all: inline (no Writer trigger: one agent, one unit at a time). Risk l
 ### New
 - [x] **T18.1** S1,A1,A2 · Unattended runs: a run script (copy of run 20's) that presses A with `VICTORY_KEYS`, ends a run with no reset after 300 s, and a reading of every run relative to the A press (L2). No source change. Risk: none.
 - [x] **T18.2** S1,S2 · Run 21: run 20's conditions with `VICTORY_CARD_AWAKE=0` (the recommendation after `ram-16gb.md` L125: the card-awake thread was one of the six threads that met id 834). No source change. Done (L4): the reset comes later, but at the same point of loading.
-- [ ] **T18.3** S2 · Run 22, an attribution run (`ram-16gb.md` T2.1's first half, never made so far: no run log has a `memory map (` line): run 20's conditions plus `VICTORY_MEMORY_MAP=2` (a walk every ~10 s, about 1 s each) and `VICTORY_MEMORY_CATEGORIES=1`. It says what holds the ~23 GB of private bytes and the working set in the draw-time wave before the reset: the title's memory or ours, and which of ours. No source change.
+- [x] **T18.3** S2 · Run 22, an attribution run (`ram-16gb.md` T2.1's first half, never made so far: no run log has a `memory map (` line): run 20's conditions plus `VICTORY_MEMORY_MAP=2` (a walk every ~10 s, about 1 s each) and `VICTORY_MEMORY_CATEGORIES=1`. It says what holds the ~23 GB of private bytes and the working set in the draw-time wave before the reset: the title's memory or ours, and which of ours. No source change. Done (L5).
+- [x] **T18.4** S2 · Run 23, the player's configuration: as run 22 but without the debug layer and DRED (`-LowRam` alone leaves both out). It says whether the reset stays in the configuration a 16 GB player runs, and what the debug layer costs in RAM (map against map). No source change. Done (L6).
+- [ ] **T18.5** S2 · Run 24: run 23 plus `VICTORY_RESIDENCY=1` (`ram-16gb.md` T2.2's first item): the opt-in residency path, with the bury lag at 16 instead of 64 and 128 MiB of spare scratch. No source change.
 
 ## Log
 
@@ -70,3 +72,31 @@ Route for all: inline (no Writer trigger: one agent, one unit at a time). Risk l
   - A17 figures: least free RAM 0 MB (trace); free RAM under 1 GiB from about 76 s; peak private 23.7 GB (run 20: 24.7); peak working set 12.1 GB; paging peak 242,251 faults in 250 ms; commit headroom never under 16.4 GB. Floor from 21:34:28.68Z (74.2 s) to the end.
   - **Reading:** `VICTORY_CARD_AWAKE` is not the cause and not a fix; it only sets how fast loading goes. The reset comes about 10 s after the world's first draws make their copies, with free RAM near zero and paging at its peak, in every run. Which memory the working set holds then has never been measured: no run had a memory map.
   - **Decision (A1):** next, run 22 as T18.3 (attribution), at run 20's conditions (card-awake back on, the launcher's default), with the unattended A.
+- **L5** (2026-11-30) **Run 22, attribution** (`run22-attribution\`, build `e9c600c`, run 20's conditions plus `VICTORY_MEMORY_MAP=2`, `VICTORY_MEMORY_CATEGORIES=1` and the unattended A; started 21:36:29Z, ended 21:38:00Z, `exit=0`). World pack at 16.4 s; device removed 68.5 s after it (the walks, 0.3–0.5 s each, slow loading). The draw-time wave starts at 59.7 s, 8.8 s before the removal, as in runs 20 and 21. Id 834 on `victory-submit`, `victory-card-awake` and `victory-gpu-heartbeat` within 10 ms, 0.9 s before the removal.
+  - **The last walk** (59.0 s after the world pack, just before the wave; committed, then in physical memory):
+
+    | Kind | Committed | In memory |
+    |------|-----------|-----------|
+    | the title's heaps | 4,628 MB | 1,557 MB |
+    | views of the title's pages | 6,515 MB | 2,210 MB |
+    | the title's page pool (mapped) | 6,236 MB | 0 MB |
+    | process heap segments | 2,842 MB | 2,831 MB |
+    | write-combined (upload memory; also card memory the CPU maps) | 5,537 MB | 1,907 MB |
+    | other private, 1 MB and more | 1,711 MB | 1,670 MB |
+    | other private, under 1 MB | 69 MB | 64 MB |
+    | files and mappings at host addresses (from 52 s: a 6,236 MB view of the page pool) | 6,407 MB | 586 MB |
+    | programs and libraries | 364 MB | 198 MB |
+
+    In memory: about 3.8 GB is the title's (heaps and views) and about 6.7 GB ours (process heap, write-combined, other private, programs), of a working set of about 11 GB.
+  - Of the process heap, our own Rust allocations are 1,350 MB (`memory, what holds it`); the other ~1.5 GB are the runtime's, the driver's and the debug layer's. It grew from 1,229 to 2,842 MB from 42 s to 59 s, +960 MB in the last 10 s.
+  - Write-combined allocations: 42 of 64 MB (2,688 MB) and 41 of 32 MB (1,265 MB) lead. The texture pool's 64 MB heaps are in the card's memory (`pool.rs:702-709`, `D3D12_HEAP_TYPE_DEFAULT`) and not in the address space; the staging pool is 4 of them (256 MB). The rest is likely windows in card memory the CPU maps (2,048 MB, `ram-16gb.md` T6.2) and send memory; the walk cannot tell RAM from card memory the CPU maps, so "in memory" there is not RAM alone.
+  - **In the wave the PC's memory shared with the card climbs from 1.5 to 3.76 GB in 8 s** (budget 7.48 GB), while the card's own memory goes from 3.6 to 9.0 GB of 15.6. The trace's producers then: copies 693 + 614 MB per 2 s (bytes of the PC's memory taken for new copies, `shadow::took`, which counts a card-only window's first send through upload memory), upload buffers 580 + 658 MB, host textures 1.1 GB (card memory).
+  - Host lists: 1,378 alive at the end (543 buried, 82 idle, 753 elsewhere); 48,717 calls summed over each alive list's largest recording, against 4,849 at the start.
+  - **Reading:** at the reset our own memory in RAM (about 6.7 GB, plus the shared memory pinned for the card) is larger than the title's (about 3.8 GB). The wave adds about 2.2 GB of shared memory in 8 s, from upload memory for copies and lists, while the card's own memory has some 6.5 GB of room. That makes upload memory the first lever to measure: where the card memory the CPU maps is supported, it could take those bytes instead of RAM.
+  - **Debug layer, checked:** runs 1 (release, no debug layer, no DRED) and 2 (diag, DRED, no debug layer) of 2026-11-27 were removed too, 93.6 and 84.9 s after their world pack (older code). So the debug layer is not the cause; what it costs in RAM is not known, and every run since run 3 had it.
+  - **Decision (A1):** run 23 (T18.4) in the player's configuration first, then a run with the send memory in the card (`VICTORY_SEND_BAR=1`, an existing switch), before any code.
+- **L6** (2026-11-30) **Run 23, the player's configuration** (`run23-player\`, build `e9c600c`, `-LowRam -Build diag` with no debug layer and no DRED, the walks of run 22, the unattended A; started 21:40:41Z, ended 21:42:12Z, `exit=0`). World pack at 17.1 s; device removed 69.9 s after it (`host GPU device removed after 1 submissions sent ahead`, 0x887A0007). The draw-time wave starts at 59.8 s, 10 s before. So the reset stays in the configuration a 16 GB player runs, at the same point of loading as with the debug layer (run 22: 68.5 s, wave at 59.7 s).
+  - Last walk, 58.4 s after the world pack, against run 22's (in memory): process heap 2,508 MB (2,831), write-combined 1,552 (1,907), other private of 1 MB and more 1,026 (1,670), under 1 MB 1 (64); the title's heaps 1,574 (1,557) and views 2,629 (2,210). Our own Rust allocations 1,250 MB (1,350).
+  - So the debug layer and DRED cost about 1.4 GB of RAM at that point; without them the system gives the room to the title's pages (+0.4 GB of views in memory), and the reset comes at the same point.
+  - A17 figures: least free RAM 227 MB; peak private 22.2 GB; peak working set 12.7 GB; paging peak 325,320 faults in 250 ms; shared memory 1.15 GB before the wave, 3.63 GB at the end; card memory 10.0 GB at most.
+  - **Decision (A1):** before code, one more existing switch, `VICTORY_RESIDENCY=1` (run 24, T18.5), because it shortens the bury lag that keeps 543 lists and their memory alive in run 22. Meanwhile T19.1 is written (not built while a run is on: a build takes several GB of RAM).
