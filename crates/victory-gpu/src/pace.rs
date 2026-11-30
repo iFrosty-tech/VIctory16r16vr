@@ -395,8 +395,9 @@ pub(crate) fn band() -> Band {
 
 /// The band for a brake of T17 named by its own switch
 /// (`VICTORY_PACE_PIPELINES` and the like): `Some` only where pacing, with
-/// the brake's switch not `0` (read once per name), once the thread has
-/// sampled; `None` otherwise, and the caller keeps its path from before.
+/// the brake's switch on (`switch_on`: not `0`, or `1` for the brakes
+/// that make the title's threads wait; read once per name), once the thread
+/// has sampled; `None` otherwise, and the caller keeps its path from before.
 pub fn brake(switch: &str) -> Option<Band> {
     brake_for(pacing(), || brake_on(switch), sampled)
 }
@@ -428,8 +429,8 @@ fn brake_on(switch: &str) -> bool {
 /// stays in Floor all through play, so they held the title in play as in
 /// loading: with them, run 26 drew at 303 ms a frame (median, 2 to 10
 /// minutes in); with only
-/// these two off, run 28 drew at 114 ms, with less memory than with every
-/// brake off (run 27), and went through the loading burst as well (the
+/// these two off, run 28 drew at 114 ms, with less shared and private memory
+/// than with every brake off (run 27), and went through the loading burst as well (the
 /// bury lag carries it, part 2 of the 16 GB plan, L8 and L13).
 const WAITING_BRAKES: [&str; 2] = [FLOOR_SWITCH, crate::host::PACE_SUBMIT_SWITCH];
 
@@ -547,7 +548,8 @@ thread_local! {
 /// band first ([`floor_band`]), its switch in Floor only. So in any other
 /// band, and before the first sample, a draw costs [`pacing`] and one atomic
 /// load; with `VICTORY_PACE=0` or on a larger PC, [`pacing`] alone; with
-/// `VICTORY_PACE_FLOOR=0`, the switch too, in Floor only. The milliseconds
+/// `VICTORY_PACE_FLOOR` unset or not `1` (the default, [`WAITING_BRAKES`]),
+/// the switch too, in Floor only, and no stall. The milliseconds
 /// slept. With `VICTORY_THIN=1` the draws run on threads of ours
 /// (`crate::list` `thin`), and those are the ones that stall.
 pub(crate) fn floor_stall(made: impl FnOnce() -> u64) -> u64 {

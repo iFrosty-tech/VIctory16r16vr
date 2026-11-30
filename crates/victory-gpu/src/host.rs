@@ -3225,13 +3225,15 @@ mod relay_tests {
 /// memory and scratch chunks are held until then, and a frame's lists held
 /// all at once ran the slots out before (run 45).
 ///
-/// Where little RAM limits the budgets it follows the process RAM band
-/// (`crate::pace`, T17.9): at most 64 in High and 16 in Floor, so that
-/// fewer lists hold memory until they land while free RAM runs out; Calm
-/// and Watch as above. Below the cap of before (256) a wait for fewer
-/// gives up after 250 ms; at it, it waits with no limit, as before
-/// ([`late_wait_for`]). `VICTORY_PACE_SUBMIT=0` or `VICTORY_PACE=0` turns
-/// that off, and a set `VICTORY_LATE_WAIT_LISTS` wins over the band.
+/// With `VICTORY_PACE_SUBMIT=1`, where little RAM limits the budgets, it
+/// follows the process RAM band (`crate::pace`, T17.9): at most 64 in High
+/// and 16 in Floor, so that fewer lists hold memory until they land while
+/// free RAM runs out; Calm and Watch as above. Below the cap of before
+/// (256) a wait for fewer gives up after 250 ms; at it, it waits with no
+/// limit, as before ([`late_wait_for`]). Unset or `0` (the default, since
+/// the band stays in Floor through play on a 16 GB PC and the wait held the
+/// title there) and with `VICTORY_PACE=0`, it does not; a set
+/// `VICTORY_LATE_WAIT_LISTS` wins over the band.
 fn late_most() -> usize {
     let (band, set) = late_pace();
     late_most_for(band, set)

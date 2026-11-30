@@ -1565,8 +1565,9 @@ thread_local! {
 /// How many host textures the calling thread has made ([`hosted`]) since it
 /// began. The emergency floor reads it with the copies the thread made
 /// (`crate::shadow::made_here`) at the start of each draw (`crate::draw`,
-/// `crate::pace::floor_stall`): in the Floor band, a recording thread that
-/// made new ones since its last draw there stalls before the next. It
+/// `crate::pace::floor_stall`, only with `VICTORY_PACE_FLOOR=1`): in the
+/// Floor band, a recording thread that made new ones since its last draw
+/// there stalls before the next. It
 /// cannot stall here: the texture's own lock is taken below, and callers
 /// hold others of ours (a descriptor slot's, `HostHeap::mirror`).
 #[cfg(windows)]
