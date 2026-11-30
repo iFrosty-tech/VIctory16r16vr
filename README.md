@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=600&size=20&duration=2800&pause=900&color=FF6A00&center=true&vCenter=true&width=640&lines=Porting%2C+not+emulating.;280+ms+%E2%86%92+53+ms+a+frame.+Next+stop%3A+33.;Fit+a+Series+X+run+in+16+GB+of+RAM.;Shaders+translated+ahead+of+time." alt="Porting, not emulating. 280 ms to 53 ms a frame, next stop 33. Fit a Series X run in 16 GB of RAM. Shaders translated ahead of time.">
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=600&size=20&duration=2800&pause=900&color=FF6A00&center=true&vCenter=true&width=640&lines=Porting%2C+not+emulating.;Fit+a+Series+X+run+in+16+GB+of+RAM.;Next+stop%3A+33+ms+a+frame.;Shaders+translated+ahead+of+time." alt="Porting, not emulating. Fit a Series X run in 16 GB of RAM. Next stop: 33 ms a frame. Shaders translated ahead of time.">
 </p>
 
 <p align="center">
@@ -33,8 +33,10 @@
 
 **VIctory16r16vr** is a fork of [VIctory](https://github.com/Marvisak/VIctory), a
 compatibility layer that runs an Xbox Series title natively on Windows from files
-the user supplies. This fork has one job: make that title playable on a PC with
-**16 GB of RAM and a 16 GB card**.
+the user supplies. It builds on
+[VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX), which ported the
+title's renderer on an RX 7900 XTX. This fork has one job: make that title
+playable on a PC with **16 GB of RAM and a 16 GB card**.
 
 > [!IMPORTANT]
 > **This repository contains no game files, code or assets.** You need your own
@@ -55,9 +57,10 @@ lighting that is too bright or too dark when walking indoors are next in line.
 
 ## Where it stands (2026-11-28)
 
-Two PCs, both on Windows 11, the Series X profile and ray tracing off.
+Two PCs, both on Windows 11, the Series X profile and ray tracing off. The RX
+7900 XTX numbers are VIctory-7900XTX's, measured on its PC.
 
-| | Dev PC | Target PC (the point of this repo) |
+| | VIctory-7900XTX's PC | Target PC (the point of this repo) |
 |---|---|---|
 | CPU | Intel i9-12900K | Intel i9-9900K |
 | RAM | 64 GB | **16 GB** |
@@ -76,19 +79,19 @@ change aimed at the 16 GB PC is measured on a real run, the way
   <sub>The 16 GB PC, minutes into every run so far.</sub>
 </p>
 
-**Frame time on the dev PC**, same city street, 7 ms per block:
+**Frame time on VIctory-7900XTX's PC**, same city street, 7 ms per block:
 
 ```text
 where it started, day 0        280 ms  ████████████████████████████████████████
 before the renderer patches  57-75 ms  ████████░░░
-renderer patches 1 + 2 on      ~53 ms  ███████▋   ← you are here
+renderer patches 1 + 2 on      ~53 ms  ███████▋   ← where this fork starts
 the goal: 30 fps              33.3 ms  ████▊
 ```
 
 Shaders the title uses that translate: **all of them** (25,790 of 25,985; the
 rest are unused geometry shaders).
 
-### Renderer patches (off by default while they are tested)
+### Renderer patches (from VIctory-7900XTX, off by default while they are tested)
 
 | Switch | What it does |
 |---|---|
@@ -192,11 +195,12 @@ The switches, the budgets and how to compare two runs:
 [docs/memory.md](docs/memory.md).
 
 <details>
-<summary><b>What else is different from upstream</b></summary>
+<summary><b>Inherited from VIctory-7900XTX</b></summary>
 
 <br>
 
-In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
+What VIctory-7900XTX changed from upstream, in short; the reasons and the
+measurements are in [docs/findings.md](docs/findings.md).
 
 - **List calls are written down, not carried out, on the title's threads**
   (`VICTORY_THIN`): eight threads of ours translate them.
@@ -248,14 +252,18 @@ In short; the reasons and the measurements are in [docs/findings.md](docs/findin
 
 <img align="right" width="200" src="https://media.giphy.com/media/LmNwrBhejkK9EFP504/giphy.gif" alt="A cat types furiously on a laptop">
 
-This is a tree of other people's work with more on top. The history is kept, and
-commits taken from elsewhere name the commit and its author.
+This is a tree of other people's work with more on top. This repository's history
+starts with one commit that imports it, as of 2026-11-26; the history of that work
+stays in the repositories below.
 
 - **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
   contributors: the loader, the runtime services, the Direct3D 12 back end and
   the shader recompiler.
+- **[avatarmanz/VIctory-7900XTX](https://github.com/avatarmanz/VIctory-7900XTX)**:
+  the fork this one started from: the renderer patches, the changes listed under
+  "Inherited from VIctory-7900XTX", and the RX 7900 XTX measurements.
 - **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork
-  this one started from, and the people whose pull requests it carries.
+  VIctory-7900XTX started from, and the people whose pull requests it carries.
 - **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
   cube gradients, sparse textures.
 - **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
