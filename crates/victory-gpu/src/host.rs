@@ -632,7 +632,7 @@ fn bury_lag() -> u64 {
 /// some 540 lists buried at the loading burst's draw-time wave, each with
 /// its allocator and its upload memory, and every such run lost the device
 /// about 10 s after the wave (runs 14–23 of the 16 GB plan). With 16, some
-/// 150–210 lists were buried, and runs 24 and 25 went through the wave and
+/// 90–210 lists were buried, and runs 24 and 25 went through the wave and
 /// drew the world for four minutes with no device loss (part 2, L7 and L8).
 fn bury_lag_default(_residency: bool, limited: bool) -> u64 {
     if limited { 16 } else { 64 }
@@ -2690,7 +2690,8 @@ impl Deferred {
 
     /// The list has run and landed: its refreshes of windows of title
     /// memory outside buffers go now, not at its reset after the bury lag
-    /// ([`bury_lag`], 64 flights), so the sweep may let those windows go
+    /// ([`bury_lag`]: 64 flights, 16 where little RAM limits the budgets),
+    /// so the sweep may let those windows go
     /// ([`crate::shadow::let_go_idle`]). Nothing runs or reads a landed
     /// list's refreshes again: it is never submitted again, and its reset
     /// drops what is left. The windows go through [`retire`], which waits

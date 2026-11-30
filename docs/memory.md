@@ -293,7 +293,7 @@ instead of 64 before they are reset or dropped (the bury lag,
 `crates/victory-gpu/src/host.rs`, `bury_lag_default`): with 64, some 540
 lists, each with its allocator and its upload memory, were buried at the
 loading burst's draw-time wave, and every run on a 16 GB PC lost the device
-about 10 s later; with 16, some 150–210, and the runs went on.
+about 10 s later; with 16, some 90–210, and the runs went on.
 `VICTORY_BURY_LAG=64` keeps the larger PC's lag. The lag guards against
 device losses (reads of memory given back while work in flight still names
 it), so a device loss on such a PC is worth a run with it. The spare scratch
