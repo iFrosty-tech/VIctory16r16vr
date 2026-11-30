@@ -466,7 +466,7 @@ Host textures are DEFAULT-heap allocations in VRAM. They count against commit, n
   - **Route:** inline by the parent (one unit, no writer reason; L117).
   - **Run:** run 19 with the user's go, using the script of runs 16 and 18 on a diagnostics build of this branch with `VICTORY_D3D12_DEBUG=1`. TdrDelay did not move the reset (L113), so it may be the default again. The run reads which site's `Map` fails and when, against the heartbeat and the removal.
 
-- [ ] **T17.13** S12,A20 · Name the calling thread on the `Map failed:` and `D3D12 now:` lines (diagnostics builds only). Built: `e9c600c` (L123); run 20 prepared, waiting for the user's go (L122).
+- [x] **T17.13** S12,A20 · Name the calling thread on the `Map failed:` and `D3D12 now:` lines (diagnostics builds only). Built: `e9c600c` (L123); run 20 done (L125): id 834 came on six threads within 79 ms.
   - **Problem (L120):** in run 19 the four id 834 messages came 1.0 s before the removal, but no `Map` of ours failed. The kernel call that ran out of memory is inside the runtime or the driver, and the line does not say which thread made it. Our threads are named (`victory-submit`, `victory-relay`, `victory-pace`, `title-main` and others).
   - **Behaviour:** `Map failed: site=<file>:<line> hresult=<0x…> thread="<name>" tid=<id> <message>`; `D3D12 now: <text>` gains `thread="<name>" tid=<id>` beside `id` and `severity`. The thread's name is `"unnamed"` without one. The id is `copystat::thread_id` (`GetCurrentThreadId`), which is reused, not copied. The name is the system's thread description (`GetThreadDescription`), not `std::thread::current()`, which panics when the layer calls back while the process ends (L123).
   - **Surface:** `crates/victory-gpu/src/cpumap.rs`, `crates/victory-gpu/src/host/arrival.rs`, `crates/victory-gpu/src/copystat.rs` (`thread_id` made `pub(crate)`, new `calling_thread`), `docs/memory.md` (the two rows).
@@ -1454,3 +1454,16 @@ Host textures are DEFAULT-heap allocations in VRAM. They count against commit, n
   - **Commit:** `e9c600c`.
   - **Diag build:** `cargo build --locked --profile diag -p victory --features diagnostics`, 55 s, clean. `target\diag\victory.exe` is 15,063,040 bytes, built 20:07 local; no source is newer.
   - **Run 20 prepared, not launched (L122):** `run20-threads.sh` is `run19-map-log.sh` with its output in `run20-threads\` (counters copied; the name was checked free). The diff is the header line, the folder and the log name. It waits for the user's go, with the PC free.
+- **L124** (2026-11-30) User, verbatim: "lancia il run 20". The go for run 20 (L122).
+- **L125** (2026-11-30) **Run 20** (`run20-threads\`, started 19:21:57Z, ended 19:23:19Z, `exit=0`). The device was removed at 19:23:11.847Z, 1 min 14.8 s after the start. The callback logged 1,228 messages as they came, and the read-out had 1,227.
+  - **Id 834 on six threads within 79 ms:**
+    - `victory-card-awake` at 19:23:10.593Z;
+    - `victory-list-4`, `victory-list-1`, `victory-list-3` and `victory-list-5` at 10.594Z (all four within 0.13 ms);
+    - `victory-gpu-heartbeat` at 10.672Z.
+  - **No `Map` of ours failed in the whole run.** The `D3D12 now:` line of the removal came on `victory-card-awake`.
+  - **Heartbeat:** no beat completed after its own 834 (`largest 0.0 ms` from 10.883Z on), so the heartbeat stopped at that call.
+  - **The end:** `fail()`: `a host command list did not close (0x80004005): a command recorded into it was invalid; device removed: ... (0x887A0007); debug layer: Kernel memory failure. There might be a memory leak.`
+  - **Memory just before:** free RAM fell from 528 MB (09.630Z) to 336 MB (10.633Z), the lowest of any run. Page faults reached 136,629 in 250 ms (10.382Z). The working set grew from 4.7 to 5.7 GB in one second, with private bytes at 23.8 GB. The PC's memory shared with the card was 3.55–3.72 GB in use (budget 7.48 GB), the card's own 10.2–10.4 GB (budget 15.6 GB). The process band was Floor. Free RAM rose again afterwards (710 MB at 11.634Z, 819 MB at 11.884Z).
+  - **Card awake:** `scripts\play.ps1` sets `VICTORY_CARD_AWAKE=1` for every run (`play.ps1:22`), so the thread that keeps the card's clocks up, with about 500 submissions a second on a compute queue (`host/awake.rs`), ran in all of runs 1–20.
+  - **Reading (not proven):** the kernel refused memory to every thread that called into D3D12 in that moment: one card-awake submission, four recording threads and the heartbeat. So the cause is not one call of ours; the system ran out of the memory its graphics kernel needs, while free RAM was about 340 MB. The brakes held the Floor band, and free RAM still fell from 528 to 336 MB in one second, while our working set grew by about 1 GB through page faults. That is paging in, which the brakes do not cover.
+  - **Next:** the user's decision.
