@@ -90,8 +90,10 @@ sample on their own. Each change logs a `memory, pace:` line (below), in
 every build. `VICTORY_PACE=0` starts no thread: each samples on its own, as
 on a larger PC, and every brake that reads this band is off.
 
-Fewer lists fly in the band's High and Floor
-(`crates/victory-gpu/src/host.rs`, `late_most_for`, `late_wait_for`): a
+With `VICTORY_PACE_SUBMIT=1`, fewer lists fly in the band's High and Floor
+(`crates/victory-gpu/src/host.rs`, `late_most_for`, `late_wait_for`); off
+by default, since on a 16 GB PC the band stays in Floor all through play, and
+the wait held the title there as in loading (below). With it on, a
 submission sent ahead waits, once lists in the air reach the most, until
 fewer are, because each holds its memory until it lands. The most is 64 in
 High and 16 in Floor instead of 256. Below 256 such a wait gives up after
@@ -108,7 +110,7 @@ and the cap, so the wait is the one of before, with no limit, in every band.
 The 250 ms limit is for the relay's second stage (the default) only: with
 `VICTORY_RELAY=1`, or without the relay, the most follows the band too, but
 a submission at the most still waits for everything in the air, with no
-limit. `VICTORY_PACE_SUBMIT=0` keeps 256 and the wait with no limit.
+limit. Unset (or `0`), 256 and the wait with no limit, as on a larger PC.
 
 A brake on textures picked by index reads the band
 (`crates/victory-gpu/src/residency.rs`, `prefetch_limit_for`;
@@ -146,8 +148,12 @@ that fills up holds the title's next enqueue until a request finishes.
 and so does a set `VICTORY_DSTORAGE_STAGING_MB` (any whole number, `0`
 included): a set staging value wins, and requests start as on a larger PC.
 
-In the Floor band, the title's recording threads wait a little before
-their draws (`crates/victory-gpu/src/pace.rs`, `floor_stall`). At the start
+With `VICTORY_PACE_FLOOR=1`, in the Floor band, the title's recording
+threads wait a little before their draws (`crates/victory-gpu/src/pace.rs`,
+`floor_stall`). It is off by default, with the brake on lists in the air
+above: with both on, a 16 GB PC drew play at a median of 303 ms a frame
+(run 26 of the 16 GB plan, part 2), with both off at 114 ms (run 28), and
+the loading burst went through either way. At the start
 of each draw and dispatch the title records (`crates/victory-gpu/src/draw.rs`),
 a thread that made new copies of title memory or new host textures since
 its last draw in Floor sleeps in steps of 5 ms until the band leaves Floor:
@@ -164,7 +170,7 @@ title's list calls only write down their arguments and threads of ours run
 the draws, so the stall holds those threads instead of the title's, and a
 submission waits in its line until they have run its lists. Outside Floor,
 a draw only looks at the band; the switch is read in Floor only.
-`VICTORY_PACE_FLOOR=0` turns this off; so does `VICTORY_PACE=0`. The first
+Unset (or `0`) it is off; `VICTORY_PACE=0` turns it off too. The first
 stall logs a `memory, pace: the floor band stalls` line (below).
 
 Windows of title memory outside buffers go to the card's memory with no RAM
@@ -288,8 +294,16 @@ sweep lets each go once it has been unused for 2 s, and the next fetch makes
 it again (`crates/victory-gpu/src/host.rs`, `fetch_buffer_stale`). A fetch
 runs under a lock that the sweep only tries, so a buffer is never let go
 during a fetch.
-The bury lag stays 64 and the spare scratch 1 GiB: both guard against device
-losses. Outside a run, `victory warm` starts at most 4 processes at once
+A host list that has run, and what a submission let go, wait 16 submissions
+instead of 64 before they are reset or dropped (the bury lag,
+`crates/victory-gpu/src/host.rs`, `bury_lag_default`): with 64, some 540
+lists, each with its allocator and its upload memory, were buried at the
+loading burst's draw-time wave, and every run on a 16 GB PC lost the device
+about 10 s later; with 16, some 90–210, and the runs went on.
+`VICTORY_BURY_LAG=64` keeps the larger PC's lag. The lag guards against
+device losses (reads of memory given back while work in flight still names
+it), so a device loss on such a PC is worth a run with it. The spare scratch
+stays 1 GiB, as it guards against them too. Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number
 (`apps/victory/src/warm.rs`).
 `VICTORY_RESIDENCY_LIMITED=0` keeps the budgets of a larger PC: use it for the
@@ -369,13 +383,15 @@ the highest value seen for the process figures.
 | `memory by category` | The summary by category (approximate and overlapping, not a sum). |
 | `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did; the process band's Floor shows as `high`, with `budget_mb=0`: no new copies in Floor, unless `VICTORY_PACE_HEAP_PASS=0`, which keeps High's budget). Such lines for many seconds in a row mean slots read as zeros that long. |
 | `memory, pace: the process RAM band changed` | In every build, where little RAM limits the budgets and not with `VICTORY_PACE=0`: once at the first sample (`from=unsampled`), then at each change of the process RAM band. The bands (`from`, `to`: `calm`, `watch`, `high` or `floor`), then free RAM (`free_mb`), commit headroom (`headroom_mb`), the working set (`working_mb`), private bytes (`private_mb`), the free RAM the trend projects 1 s ahead (`projected_mb`; free RAM when it does not fall) and, once the device is made, the PC's memory shared with the card in use (`shared_mb`: the in-use figure of the non-local group, as the `video memory as the system counts it` lines give it, asked at the change only). |
-| `memory, pace: a submission stopped waiting for fewer lists in the air after 250 ms` | In every build, where little RAM limits the budgets, in the process band's High or Floor, with the relay's second stage (not with `VICTORY_PACE_SUBMIT=0`, `VICTORY_PACE=0` or a set `VICTORY_LATE_WAIT_LISTS`): at most once a second, when a submission sent ahead stopped waiting for fewer lists in the air after 250 ms and went on (`crates/victory-gpu/src/host.rs`, `late_wait_for`). The lists in the air then (`lists`), the count it waited to go under (`most`: 64 in High, 16 in Floor) and the band (`band`). Lines every second mean the title's submissions wait up to 250 ms each, and lists pile up toward 256, where the wait has no limit again. |
+| `memory, pace: a submission stopped waiting for fewer lists in the air after 250 ms` | In every build, where little RAM limits the budgets, in the process band's High or Floor, with the relay's second stage (only with `VICTORY_PACE_SUBMIT=1`; not with `VICTORY_PACE=0` or a set `VICTORY_LATE_WAIT_LISTS`): at most once a second, when a submission sent ahead stopped waiting for fewer lists in the air after 250 ms and went on (`crates/victory-gpu/src/host.rs`, `late_wait_for`). The lists in the air then (`lists`), the count it waited to go under (`most`: 64 in High, 16 in Floor) and the band (`band`). Lines every second mean the title's submissions wait up to 250 ms each, and lists pile up toward 256, where the wait has no limit again. |
 | `textures picked by index: none new in the Floor RAM band` | Once, the first time the brake on textures picked by index (`VICTORY_PACE_TEXTURES`) holds their new host copies back in the Floor band of the process RAM band, while the card has room. They wait and show their texture later. |
-| `memory, pace: the floor band stalls` | Once, in every build, the first time a recording thread waits before a draw in the Floor band (`VICTORY_PACE_FLOOR`, above), with how long it waited (`slept_ms`). No line: no draw waited. |
+| `memory, pace: the floor band stalls` | Once, in every build, the first time a recording thread waits before a draw in the Floor band (only with `VICTORY_PACE_FLOOR=1`, above), with how long it waited (`slept_ms`). No line: no draw waited. |
 | `GPU heartbeat on` | Once, when the device is made: every 100 ms a thread of ours sends a 4-byte copy and then a fence signal on a copy queue of its own, and times how long the fence takes to complete (`crates/victory-gpu/src/host/heartbeat.rs`). A heartbeat that waits is waited for, never skipped, so a stall is one long heartbeat. If its copy could not be made, the line is a warning and each heartbeat is an empty signal, which does not show a busy copy engine. |
 | `GPU heartbeat slow: ` | A heartbeat that waited 500 ms or more: one line as it passes 500 ms (`had not completed`), and one when it completes (`completed`, its full length). Each has the working set, private bytes, free RAM and commit headroom, and the card's and the shared memory in use against their budgets, at that moment. On this PC the copy takes 0.2 to 0.5 ms while the card has other work, 1.3 to 1.7 ms when it has none, and 8 to 15 ms with two other copy queues keeping the copy engine busy. So the line says the copy engine, or the system's memory manager feeding it, made a 4-byte copy wait that long: the first line's time minus the wait it gives is when the stall began, and the second says how long it lasted. |
 | `GPU heartbeat off` | The heartbeat ended: the device is gone (with how long the last heartbeat waited), or its signal could not be sent. |
 | `… fps, … ms/frame` | Frame time over the last interval. |
+| `Map failed: ` | In a diagnostics build, at the moment it happens: mapping one of our buffers for the CPU failed (`crates/victory-gpu/src/cpumap.rs`). `site=` is the calling file and line, `hresult=` the error (`0x8007000e` is `E_OUTOFMEMORY`), `thread=` and `tid=` the calling thread's name (`"unnamed"` without one) and system id, then the error's text. The line's own time is when it failed. In the device-reset runs the debug layer reported such failures (id 834) right before the removal. |
+| `D3D12 now: ` | In a diagnostics build with `VICTORY_D3D12_DEBUG=1`: a debug layer message (`id`, `severity`), logged when the layer produces it (`crates/victory-gpu/src/host/arrival.rs`), with the thread the layer called us on (`thread`, `tid`): for a check of a call, the thread that made it; `"unnamed"` for a thread of the runtime or the driver. The same message comes again later as `D3D12: `, when the queue is read out after a submission or when the run fails. The warning `debug layer messages logged at the read-out only` means the system cannot call us back, so only the `D3D12: ` lines come. |
 | `device-removed data` | A lost device. |
 
 A commit-limit failure is Windows error 1455 in `crashes.log` (under the data

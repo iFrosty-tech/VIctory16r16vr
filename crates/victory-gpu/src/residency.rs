@@ -11,8 +11,8 @@
 //! Off, nothing here changes anything, except that for 500 ms after the card
 //! refused memory (E_OUTOFMEMORY) the texture pass stops ([`upload_refused`]),
 //! and that with 20 GiB of RAM or less the budgets of a smaller PC apply on
-//! their own ([`limited_host_ram`]; `VICTORY_RESIDENCY_LIMITED=0`: not), but
-//! for the bury lag (`host::bury_lag`), which stays 64, and the spare scratch
+//! their own ([`limited_host_ram`]; `VICTORY_RESIDENCY_LIMITED=0`: not), the
+//! bury lag of 16 (`host::bury_lag`) among them, but for the spare scratch
 //! (`host::spare_limit`), which stays 1 GiB.
 use crate::pace::Band;
 use std::sync::OnceLock;

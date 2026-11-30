@@ -1304,9 +1304,9 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
     list.fill_scratch(address as *const u8, len)
 }
 
-/// The emergency floor (T17.10, `crate::pace::floor_stall`), first thing in
-/// each draw and dispatch the title records, before anything of it is
-/// looked up or made: in the Floor band, a recording thread that made new
+/// The emergency floor (T17.10, `crate::pace::floor_stall`; only with
+/// `VICTORY_PACE_FLOOR=1`), first thing in each draw and dispatch the title
+/// records, before anything of it is looked up or made: in the Floor band, a recording thread that made new
 /// copies of title memory (`crate::shadow::made_here`) or host textures
 /// (`crate::resource::hosted_here`) since its last draw there sleeps a
 /// little, then the draw goes on as before.

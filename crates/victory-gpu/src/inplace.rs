@@ -735,7 +735,7 @@ impl Rig {
         let mut data = std::ptr::null_mut();
         // SAFETY: the mapping holds `size` bytes until unmapped.
         unsafe {
-            back.Map(0, None, Some(&mut data))?;
+            crate::cpumap::map(&back, None, &mut data)?;
             let bytes = std::slice::from_raw_parts(data.cast::<u8>(), size).to_vec();
             back.Unmap(0, None);
             Ok(bytes)
@@ -748,7 +748,7 @@ impl Rig {
         let mut data = std::ptr::null_mut();
         // SAFETY: the mapping holds the buffer's bytes until unmapped.
         unsafe {
-            up.Map(0, None, Some(&mut data))?;
+            crate::cpumap::map(&up, None, &mut data)?;
             std::ptr::copy_nonoverlapping(bytes.as_ptr(), data.cast::<u8>(), bytes.len());
             up.Unmap(0, None);
         }

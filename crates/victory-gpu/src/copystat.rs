@@ -1731,9 +1731,38 @@ thread_local! {
     static UNSENT: std::cell::Cell<(u64, u64)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-fn thread_id() -> u32 {
+/// The calling thread's system id (`GetCurrentThreadId`).
+pub(crate) fn thread_id() -> u32 {
     // SAFETY: a plain query.
     unsafe { windows_sys::Win32::System::Threading::GetCurrentThreadId() }
+}
+
+/// The calling thread's name (`unnamed` without one: a thread of the
+/// runtime or the driver) and its system id, for the lines that say which
+/// thread made a call (`Map failed:`, `D3D12 now:`; the 16 GB plan's T17.13).
+///
+/// The name is the system's thread description, which Rust sets for named
+/// threads, not `std::thread::current()`: the debug layer calls back while
+/// the process ends, after the thread's local data is gone, where
+/// `current()` panics.
+pub(crate) fn calling_thread() -> (String, u32) {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadDescription};
+    let mut name = std::ptr::null_mut();
+    let mut text = String::new();
+    // SAFETY: this thread's pseudo handle; the description is the system's,
+    // ended by a zero, freed as asked.
+    unsafe {
+        if GetThreadDescription(GetCurrentThread(), &mut name) >= 0 && !name.is_null() {
+            let len = (0..).take_while(|&i| *name.add(i) != 0).count();
+            text = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+            LocalFree(name.cast());
+        }
+    }
+    if text.is_empty() {
+        text = "unnamed".into();
+    }
+    (text, thread_id())
 }
 
 fn micros(t: windows_sys::Win32::Foundation::FILETIME) -> u64 {
