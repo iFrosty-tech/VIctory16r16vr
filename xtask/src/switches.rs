@@ -4,7 +4,9 @@
 //! (`std::env::var("VICTORY_X")`, `crate::switch::on("VICTORY_X")`,
 //! `crate::ab::pick("VICTORY_X")`), so a name the Markdown files give must
 //! appear quoted in at least one Rust file. xtask's own files are left out
-//! of the search: this module's tests name switches of their own.
+//! of the search: this module's tests name switches of their own. The ODD
+//! logbook (`odd/`) is left out of the documents: it also names switches
+//! that were tried and taken out.
 
 use std::collections::BTreeSet;
 
@@ -29,6 +31,14 @@ fn names(text: &str) -> BTreeSet<String> {
     found
 }
 
+/// The Markdown files of `files` whose switch names the code must read:
+/// all of them but the ODD logbook's.
+fn documents(files: &[String]) -> impl Iterator<Item = &String> {
+    files
+        .iter()
+        .filter(|p| p.ends_with(".md") && !p.starts_with("odd/"))
+}
+
 /// The names of `documented` that no text of `sources` holds in quotes.
 fn unread<'a>(documented: &'a BTreeSet<String>, sources: &[String]) -> Vec<&'a str> {
     documented
@@ -48,7 +58,7 @@ fn documented_switches_are_read() {
     let read = |path: &String| std::fs::read_to_string(root.join(path)).ok();
     let mut documented = BTreeSet::new();
     let mut doc_of = Vec::new();
-    for path in files.iter().filter(|p| p.ends_with(".md")) {
+    for path in documents(&files) {
         for name in names(&read(path).unwrap_or_default()) {
             doc_of.push((name.clone(), path.clone()));
             documented.insert(name);
@@ -91,6 +101,20 @@ fn finds_whole_names_only() {
         found,
         ["VICTORY_LATE_WAIT", "VICTORY_LATE_WAITS", "VICTORY_X"]
     );
+}
+
+#[test]
+fn the_odd_logbook_is_left_out() {
+    let files = [
+        "README.md",
+        "docs/memory.md",
+        "odd/tasks/ram-16gb.md",
+        "odd/reports/gpu-device-reset-16gb.md",
+        "crates/victory-gpu/src/pace.rs",
+    ]
+    .map(String::from);
+    let kept: Vec<&String> = documents(&files).collect();
+    assert_eq!(kept, ["README.md", "docs/memory.md"]);
 }
 
 #[test]
