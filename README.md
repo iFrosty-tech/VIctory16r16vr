@@ -55,7 +55,7 @@ into a versioned store that is kept between builds. Ray tracing stays optional
 and off by default. The picture comes after the frame rate: texture pop-in and
 lighting that is too bright or too dark when walking indoors are next in line.
 
-## Where it stands (2026-11-28)
+## Where it stands (2026-11-30)
 
 Two PCs, both on Windows 11, the Series X profile and ray tracing off. The RX
 7900 XTX numbers are VIctory-7900XTX's, measured on its PC.
@@ -65,19 +65,38 @@ Two PCs, both on Windows 11, the Series X profile and ray tracing off. The RX
 | CPU | Intel i9-12900K | Intel i9-9900K |
 | RAM | 64 GB | **16 GB** |
 | GPU | Radeon RX 7900 XTX | Radeon **RX 6800 16 GB** |
-| State | Runs: city street at about 53 ms a frame (about 19 fps), about 35 GB of private memory | Loses the GPU (a device reset) in the first minutes, while the title loads |
+| State | Runs: city street at about 53 ms a frame (about 19 fps), about 35 GB of private memory | **Loads and plays**: about 8 to 9 fps in the world (115 ms a frame, median), up to 15 minutes held with no device loss; 26 to 31 GB of private memory |
 
-On the target PC, the lead is free physical RAM running out during a loading
-burst: commit is not what runs out (a larger pagefile resets at the same point),
-and a longer `TdrDelay` does not help. Every
-change aimed at the 16 GB PC is measured on a real run, the way
-[docs/memory.md](docs/memory.md) describes.
+Until 2026-11-30 every run on the target PC lost the GPU (a device reset) about
+10 s after the loading burst's first world draws, about a minute after the
+start screen. What changed it: host command lists that have run, with the
+memory each holds, now wait 16 submissions before they are reused instead of
+64, where little RAM limits the budgets. Some 540 of them were held at that
+moment before, 90 to 210 now. Six runs in a row then loaded and played, against
+ten resets in a row before. Two brakes that made the title's own threads wait
+whenever free RAM was short are now off by default: on a 16 GB PC free RAM stays
+short all through play, and play went from 303 to about 115 ms a frame.
+
+Measured with the diagnostics build (`-LowRam -Build diag`); the release build
+has not been measured on the 16 GB PC yet. Every change aimed at the 16 GB PC is
+measured on a real run, the way [docs/memory.md](docs/memory.md) describes; the
+logbooks are [odd/tasks/ram-16gb.md](odd/tasks/ram-16gb.md) and
+[odd/tasks/ram-16gb-part2.md](odd/tasks/ram-16gb-part2.md).
 
 <p align="center">
   <img width="320" src="https://media.giphy.com/media/QMHoU66sBXqqLqYvGO/giphy.gif" alt="A cartoon dog sits in a burning room, sips coffee and says: this is fine">
   <br>
-  <sub>The 16 GB PC, minutes into every run so far.</sub>
+  <sub>The 16 GB PC, a minute into every run until 2026-11-30.</sub>
 </p>
+
+**Frame time on the 16 GB PC**, in the world, 7 ms per block:
+
+```text
+reset in loading, runs 1-23         -   (never got there)
+plays, brakes on in play       303 ms  ███████████████████████████████████████████▎
+plays, waiting brakes off     ~115 ms  ████████████████▍   ← now
+the goal: 30 fps              33.3 ms  ████▊
+```
 
 **Frame time on VIctory-7900XTX's PC**, same city street, 7 ms per block:
 
@@ -226,8 +245,11 @@ measurements are in [docs/findings.md](docs/findings.md).
 
 <img align="right" width="200" src="https://media.giphy.com/media/13HgwGsXF0aiGY/giphy.gif" alt="Moss from The IT Crowd types calmly while the computer next to him is on fire">
 
-- **On the 16 GB PC, the GPU is reset in the first minutes**, while the title
-  loads. Under investigation; see [Where it stands](#where-it-stands-2026-11-28).
+- **On the 16 GB PC, memory is near its limits in long play**: in a 15-minute
+  run the card's memory reached 95 % of its budget and the PC's memory shared
+  with the card about 90 %, and the working set peaks at 12 to 13 GB. Runs of
+  30 minutes and of the release build are still to be made; see
+  [Where it stands](#where-it-stands-2026-11-30).
 - Trees, signs and far objects flicker in the distance in some places.
 - Lighting is too bright or too dark after walking indoors, until the title has
   run for a while; rooms with little direct light are too dark without `-RayTracing`.
@@ -241,6 +263,7 @@ measurements are in [docs/findings.md](docs/findings.md).
 | Read | When you want |
 |---|---|
 | [docs/memory.md](docs/memory.md) | To measure what a run holds in memory and compare two runs |
+| [odd/tasks/ram-16gb-part2.md](odd/tasks/ram-16gb-part2.md) | The 16 GB work run by run, from the first run that played (part 1: [odd/tasks/ram-16gb.md](odd/tasks/ram-16gb.md)) |
 | [docs/findings.md](docs/findings.md) | The reasons and measurements behind every change |
 | [docs/architecture.md](docs/architecture.md) | How the layer is put together |
 | [docs/replay.md](docs/replay.md) | Frame record and replay, per-pass times |
