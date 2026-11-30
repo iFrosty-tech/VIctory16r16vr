@@ -850,13 +850,19 @@ mod tests {
     /// The verifier's probe: while two copy queues of the test keep the copy
     /// engine busy, a heartbeat takes well longer than on an idle engine. An
     /// empty signal does not: on this driver it completes without waiting for
-    /// the engine (7 us idle and busy in the verifier's probe).
+    /// the engine (7 us idle and busy in the verifier's probe). A software
+    /// adapter has no copy engine to hold up (CI's runners have no GPU), so
+    /// the probe needs a card.
     #[test]
     fn a_busy_copy_engine_holds_the_heartbeat_up() {
         static BEATS: Beats = Beats::new();
         let Some(host) = crate::host::host() else {
             return;
         };
+        if victory_shader::emit::host::on_software_adapter(&host.device) {
+            eprintln!("host device on a software adapter, no copy engine to hold up; skipped");
+            return;
+        }
         let heartbeat = begin(&host.device, None, &BEATS).expect("a heartbeat runs");
         // Other GPU tests of the parallel suite may load the card in either
         // phase (the verifier saw this fail once in five suite runs), so up

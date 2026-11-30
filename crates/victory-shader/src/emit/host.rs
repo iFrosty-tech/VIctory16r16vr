@@ -85,6 +85,12 @@ fn adapter_desc(device: &ID3D12Device) -> windows::core::Result<DXGI_ADAPTER_DES
     }
 }
 
+/// Whether `device` runs on a software adapter (WARP or the Basic Render
+/// Driver): no GPU of its own, so no engines that hold work up.
+pub fn on_software_adapter(device: &ID3D12Device) -> bool {
+    adapter_desc(device).is_ok_and(|desc| software(&desc))
+}
+
 fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL> {
     let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
         HighestShaderModel: D3D_SHADER_MODEL_6_6,
@@ -165,6 +171,16 @@ fn an_explicit_adapter_matches_an_index_or_name() {
     assert!(adapter_matches("geforce rtx 3050", 1, nvidia));
     assert!(!adapter_matches("nvidia", 0, integrated));
     assert!(!adapter_matches("", 0, integrated));
+}
+
+#[cfg(test)]
+#[test]
+fn a_warp_device_is_on_a_software_adapter() {
+    let Ok(warp) = Host::new(true) else {
+        eprintln!("no WARP device; skipped");
+        return;
+    };
+    assert!(on_software_adapter(&warp.device));
 }
 
 impl Host {
