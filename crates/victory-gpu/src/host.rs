@@ -3247,7 +3247,7 @@ const LATE_MOST_FLOOR: usize = 16;
 /// (T17.9).
 const LATE_GIVE_UP: std::time::Duration = std::time::Duration::from_millis(250);
 /// The switch of T17.9's brake: fewer lists in the air in High and Floor.
-const PACE_SUBMIT_SWITCH: &str = "VICTORY_PACE_SUBMIT";
+pub(crate) const PACE_SUBMIT_SWITCH: &str = "VICTORY_PACE_SUBMIT";
 
 /// For one submission, one reading of what decides [`late_most`]: the band
 /// of the submission brake (`crate::pace::brake` for

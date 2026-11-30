@@ -415,14 +415,33 @@ fn brake_for(
     band()
 }
 
-/// Whether a brake's switch is on (not `0`), read once per name.
+/// Whether a brake's switch is on ([`switch_on`]), read once per name.
 fn brake_on(switch: &str) -> bool {
     static READ: [OnceLock<(String, bool)>; 16] = [const { OnceLock::new() }; 16];
-    read_once(
-        &READ,
-        switch,
-        |name| !off(std::env::var_os(name).as_deref()),
-    )
+    read_once(&READ, switch, |name| {
+        switch_on(name, std::env::var_os(name).as_deref())
+    })
+}
+
+/// The brakes that make the title's own threads wait: the floor stall
+/// (T17.10) and fewer lists in the air (T17.9). On a PC of 16 GB the band
+/// stays in Floor all through play, so they held the title in play as in
+/// loading: with them, run 26 drew at 303 ms a frame (median, 2 to 10
+/// minutes in); with only
+/// these two off, run 28 drew at 114 ms, with less memory than with every
+/// brake off (run 27), and went through the loading burst as well (the
+/// bury lag carries it, part 2 of the 16 GB plan, L8 and L13).
+const WAITING_BRAKES: [&str; 2] = [FLOOR_SWITCH, crate::host::PACE_SUBMIT_SWITCH];
+
+/// Whether the brake named `name` is on, its switch set to `value`: those
+/// that make the title's threads wait ([`WAITING_BRAKES`]) only at `1`,
+/// every other unless `0`.
+fn switch_on(name: &str, value: Option<&OsStr>) -> bool {
+    if WAITING_BRAKES.contains(&name) {
+        value.is_some_and(|v| v == "1")
+    } else {
+        !off(value)
+    }
 }
 
 /// `read(name)` once per name while `slots` last, then from its slot. A slot
@@ -680,6 +699,7 @@ mod tests {
         Band, FLOOR_SWITCH, FloorBudget, GIB, Pace, SPAWNS, Sample, band, brake, brake_for,
         floor_band_for, floor_stall_from, floor_stall_with, floor_wait, off, on_thread_budget,
         pace_band, pacing, pacing_from, read_once, sampled, shared_band, shared_band_for,
+        switch_on,
     };
     use crate::host::{RamBand, ram_band};
     use std::cell::Cell;
@@ -1161,6 +1181,37 @@ mod tests {
     fn pacing_follows_the_environment() {
         let zero = std::env::var_os("VICTORY_PACE").is_some_and(|v| v == "0");
         assert_eq!(pacing(), crate::residency::limited_host_ram() && !zero);
+    }
+
+    /// The two brakes that make the title's threads wait, the floor stall
+    /// (T17.10) and the lists in the air (T17.9), are off unless their
+    /// switch is `1`.
+    #[test]
+    fn the_brakes_that_make_the_titles_threads_wait_are_off_unless_set_to_1() {
+        for name in ["VICTORY_PACE_FLOOR", "VICTORY_PACE_SUBMIT"] {
+            assert!(!switch_on(name, None), "{name} unset");
+            assert!(!switch_on(name, Some(OsStr::new("0"))), "{name}=0");
+            assert!(!switch_on(name, Some(OsStr::new(""))), "{name} empty");
+            assert!(switch_on(name, Some(OsStr::new("1"))), "{name}=1");
+        }
+        assert_eq!(FLOOR_SWITCH, "VICTORY_PACE_FLOOR");
+        assert_eq!(crate::host::PACE_SUBMIT_SWITCH, "VICTORY_PACE_SUBMIT");
+    }
+
+    /// Every other brake is on unless its switch is `0`, as before.
+    #[test]
+    fn the_other_brakes_are_on_unless_set_to_0() {
+        for name in [
+            "VICTORY_PACE_TEXTURES",
+            "VICTORY_PACE_HEAP_PASS",
+            "VICTORY_PACE_DSTORAGE",
+            "VICTORY_PACE_PIPELINES",
+        ] {
+            assert!(switch_on(name, None), "{name} unset");
+            assert!(!switch_on(name, Some(OsStr::new("0"))), "{name}=0");
+            assert!(switch_on(name, Some(OsStr::new("1"))), "{name}=1");
+            assert!(switch_on(name, Some(OsStr::new(""))), "{name} empty");
+        }
     }
 
     /// A brake is off with `VICTORY_PACE=0`, with its own switch at `0`, and
