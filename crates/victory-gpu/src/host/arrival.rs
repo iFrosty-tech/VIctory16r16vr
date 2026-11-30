@@ -17,9 +17,21 @@ use windows::Win32::Graphics::Direct3D12::{
 };
 use windows::core::{Interface, PCSTR};
 
-/// Tests: the messages [`arrived`] logged (id, text).
+/// Tests: a message [`arrived`] logged.
 #[cfg(test)]
-static ARRIVED: std::sync::Mutex<Vec<(i32, String)>> = std::sync::Mutex::new(Vec::new());
+#[derive(Debug)]
+struct Arrived {
+    id: i32,
+    text: String,
+    /// The name of the thread the layer called us on.
+    thread: String,
+    /// Its system id.
+    tid: u32,
+}
+
+/// Tests: the messages [`arrived`] logged.
+#[cfg(test)]
+static ARRIVED: std::sync::Mutex<Vec<Arrived>> = std::sync::Mutex::new(Vec::new());
 
 /// Has the debug layer call [`arrived`] for each message it produces. Without
 /// `ID3D12InfoQueue1` (an older runtime) messages reach the log at the
@@ -46,8 +58,9 @@ pub(super) fn log_on_arrival(queue: &ID3D12InfoQueue) {
     }
 }
 
-/// One message, logged when the debug layer produces it. The layer may call
-/// this on a thread of its own; it must make no D3D call
+/// One message, logged when the debug layer produces it, with the thread it
+/// came on. The layer may call this on a thread of its own; it must make no
+/// D3D call
 /// (https://microsoft.github.io/DirectX-Specs/d3d/MessageCallback.html), so it
 /// only logs.
 unsafe extern "system" fn arrived(
@@ -63,12 +76,20 @@ unsafe extern "system" fn arrived(
         // SAFETY: the layer's text, ended by a zero, live for the call.
         unsafe { CStr::from_ptr(description.0.cast()) }.to_string_lossy()
     };
-    tracing::warn!(id = id.0, severity = severity.0, "D3D12 now: {text}");
+    // Which thread the layer called us on: the one that made the call, or
+    // one of its own (`unnamed`).
+    let (thread, tid) = crate::copystat::calling_thread();
+    tracing::warn!(id = id.0, severity = severity.0, thread = ?thread, tid, "D3D12 now: {text}");
     #[cfg(test)]
     ARRIVED
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((id.0, text.into_owned()));
+        .push(Arrived {
+            id: id.0,
+            text: text.into_owned(),
+            thread,
+            tid,
+        });
 }
 
 #[cfg(test)]
@@ -96,9 +117,42 @@ mod tests {
         let read_out = host.messages_seen();
         for message in &arrived {
             assert!(
-                read_out.contains(message),
+                read_out.contains(&(message.id, message.text.clone())),
                 "{message:?} is not in the read-out {read_out:?}"
             );
         }
+    }
+
+    /// A message the layer raises for a call on one of our threads names
+    /// that thread and its system id (T17.13).
+    #[test]
+    #[ignore = "wants --features diagnostics, VICTORY_D3D12_DEBUG=1 and a process of its own"]
+    fn a_debug_message_names_the_thread_that_made_the_call() {
+        let Some(host) = host() else {
+            return;
+        };
+        assert!(host.messages.is_some(), "the debug layer is on");
+        host.messages_seen();
+        ARRIVED.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        let tid = std::thread::Builder::new()
+            .name("debug-probe".into())
+            .spawn(|| {
+                let host = crate::host::host().expect("the host GPU");
+                let card = host.uav_buffer(256).expect("a buffer in the default heap");
+                let mut data = std::ptr::null_mut();
+                // SAFETY: a live buffer; mapping it fails, and the layer says why.
+                assert!(unsafe { crate::cpumap::map(&card, None, &mut data) }.is_err());
+                crate::copystat::thread_id()
+            })
+            .expect("a thread")
+            .join()
+            .expect("it ran");
+        let arrived = std::mem::take(&mut *ARRIVED.lock().unwrap_or_else(|e| e.into_inner()));
+        assert!(
+            arrived
+                .iter()
+                .any(|m| m.thread == "debug-probe" && m.tid == tid),
+            "no message names debug-probe (tid {tid}): {arrived:?}"
+        );
     }
 }

@@ -53,6 +53,8 @@ Status: T1, T3 (T3.1–T3.4), T4 (T4.1–T4.3), T6.1, T6.3, T5.1, T5.2, T6.5–T
 - **A18 (assumption, L93)** The user chose wave B "più il margine di uscita della banda (High↔Watch oscilla)" (L93), with no value. In High or Floor, the trend holds High until the projection reaches 2.5 GiB (2 GiB + 512 MiB); entering High by the trend stays at 2 GiB. In runs 14 and 15 the projections that flapped were 1,719–2,455 MB, so 512 MiB covers them.
 - **S11** Failed-Map log (T17.12), verbatim: "sì, procedi con il log dei Map falliti" (L117). The question it answers, verbatim: "Procedo con il log diag dei `Map` falliti?", after the recommended next step of L114: "una riga di log, solo nelle build diag, per ogni `Map` che fallisce (sito, HRESULT, istante), più i messaggi del debug layer scritti nel log nel momento in cui arrivano. Poi un solo run."
 - **A19 (assumption, L117)** S11 is read as the whole step that L114 recommends: (a) in diagnostics builds, one log line for every `ID3D12Resource::Map` that fails, giving the call site, the HRESULT and the time; (b) the debug layer's messages are logged when they arrive, not only in the read-out at device removal; (c) one run afterwards, which waits for the user's go. Builds without diagnostics are unchanged.
+- **S12** Thread on the lines (T17.13), verbatim: "sì, procedi con il nome del thread e poi il run 20" (L121). The question it answers, verbatim: "Procedo con il nome del thread e poi il run 20?", after the recommendation of L120: "aggiungere nome e id del thread alle righe `D3D12 now:` e `Map failed:`, solo nelle build diag".
+- **A20 (assumption, L121)** S12 is read as: in diagnostics builds, the `Map failed:` and `D3D12 now:` lines also give the calling thread's name (quoted; `"unnamed"` without one) and its system thread id (`GetCurrentThreadId`), so a line can be matched to one of our named threads or to a thread of the runtime. Then run 20 at run 19's conditions, with the user's go (L122).
 - **A1 (assumption, to confirm)** "Needs 16 GB" is read as follows. On the target PC, with the Series X profile and ray tracing off, a run reaches gameplay and holds for 30 minutes with:
   - a process working set ≤ ~11 GB (Windows keeps the rest);
   - GPU-visible system memory (non-local segment) within its budget, which `log_video_memory` reports;
@@ -463,6 +465,17 @@ Host textures are DEFAULT-heap allocations in VRAM. They count against commit, n
   - **Risk:** none (L118): the 7 calls in every build keep their behaviour through a pass-through that `map_returns_what_map_returns` pins; the new lines exist only in diagnostics builds, and the callback only with the debug layer on.
   - **Route:** inline by the parent (one unit, no writer reason; L117).
   - **Run:** run 19 with the user's go, using the script of runs 16 and 18 on a diagnostics build of this branch with `VICTORY_D3D12_DEBUG=1`. TdrDelay did not move the reset (L113), so it may be the default again. The run reads which site's `Map` fails and when, against the heartbeat and the removal.
+
+- [ ] **T17.13** S12,A20 · Name the calling thread on the `Map failed:` and `D3D12 now:` lines (diagnostics builds only).
+  - **Problem (L120):** in run 19 the four id 834 messages came 1.0 s before the removal, but no `Map` of ours failed. The kernel call that ran out of memory is inside the runtime or the driver, and the line does not say which thread made it. Our threads are named (`victory-submit`, `victory-relay`, `victory-pace`, `title-main` and others).
+  - **Behaviour:** `Map failed: site=<file>:<line> hresult=<0x…> thread="<name>" tid=<id> <message>`; `D3D12 now: <text>` gains `thread="<name>" tid=<id>` beside `id` and `severity`. The thread's name is `"unnamed"` without one. The id is `copystat::thread_id` (`GetCurrentThreadId`), which is reused, not copied. The name is the system's thread description (`GetThreadDescription`), not `std::thread::current()`, which panics when the layer calls back while the process ends (L123).
+  - **Surface:** `crates/victory-gpu/src/cpumap.rs`, `crates/victory-gpu/src/host/arrival.rs`, `crates/victory-gpu/src/copystat.rs` (`thread_id` made `pub(crate)`, new `calling_thread`), `docs/memory.md` (the two rows).
+  - **RED:**
+    - a `map` that fails on a thread named `map-probe` logs `thread="map-probe" tid=<its id>` after the HRESULT; the prefix test of T17.12 stays as it is;
+    - (ignored: diagnostics plus `VICTORY_D3D12_DEBUG=1`) a message the debug layer raises for a call made on a thread named `debug-probe` arrives naming that thread and its id.
+  - **Risk:** none (L123): the fields exist only in diagnostics builds; the callback makes no D3D call and no longer touches Rust's thread-local data.
+  - **Route:** inline by the parent (L121).
+  - **Run:** run 20 at run 19's conditions: which thread was in the call when id 834 came, and whether the callback ran on it.
 
 ### Open decisions
 - **D6 (user, no code)** A fixed, larger pagefile (report E2; admin and reboot).
@@ -1426,3 +1439,15 @@ Host textures are DEFAULT-heap allocations in VRAM. They count against commit, n
   - **The removal's own text:** `DXGI_ERROR_DEVICE_RESET: The hardware took an unreasonable amount of time to execute a command on a different Device Context, or the hardware crashed/hung. ... The current Device Context was NOT executing commands when the hang occurred.`
   - **Reading (not proven):** the order is the same as in runs 16–18. A kernel memory failure comes first, while free RAM is under 1 GiB. The GPU stops about 50 ms later. The reset follows about 1 s after that. The failing call is inside the runtime or the driver, reached through some D3D12 call, and not through a `Map` of ours. Which thread made it is not logged: the callback line has no thread name, although our threads are named (`victory-submit`, `victory-relay`, `victory-pace`, `title-main` and others).
   - **Next:** the user's decision. Recommended: add the thread's name and id to the `D3D12 now:` and `Map failed:` lines, diagnostics builds only, then one run. Open, and the user's to decide: merge `feat/t17-12-map-log` into `main`, push, and TdrDelay (still 10).
+- **L121** (2026-11-30) User, verbatim: "sì, procedi con il nome del thread e poi il run 20". S12, with A20 as its reading; task T17.13. The go covered run 20, until L122.
+- **L122** (2026-11-30) User, verbatim: "ok aspetta po il mio via  a lanciare il run 20". This replaces L121's go for the run: run 20 is prepared and waits for the user's go.
+- **L123** (2026-11-30) T17.13 built inline on `feat/t17-12-map-log`.
+  - **RED:** `a_failed_maps_line_names_its_thread` failed: the line had no `thread=`. `a_debug_message_names_the_thread_that_made_the_call` (diagnostics, `VICTORY_D3D12_DEBUG=1`, `--include-ignored`) failed: the arrival recorded no thread. The Map validation message it caught begins `ID3D12Resource3::ID3D12Resource::Map:`. Run 19's four id 834 messages name no API, which again points away from a `Map`.
+  - **A bug found on the way:** with `std::thread::current()` for the name, all five tests passed, but the test process then panicked on `main`: `use of std::thread::current() is not possible after the thread's local data has been destroyed`. The debug layer calls back while the process ends, and a panic in an `extern "system"` function aborts. A run of the game would have hit the same thing at exit. `calling_thread` now reads `GetThreadDescription` on the current thread (the pattern of `timeline/report.rs`), and the process exits with 0.
+  - **GREEN:** all five `cpumap` and `arrival` tests pass. The callback runs on the thread that made the call (`debug-probe`), at least for a check of a call.
+  - **Checks:**
+    - clippy `-D warnings`, plain and `--all-features`: 0.
+    - rustfmt: the new files are clean; `copystat.rs` 254 = base.
+    - `cargo test --workspace --all-features --no-fail-fast -- --test-threads=1`: 1304 passed, 1 failed, 50 ignored. The failure is the known `views_are_made_beside_the_heap_and_copied_in` (L118).
+    - The plain build's code is unchanged: every change is under `diagnostics`.
+  - **Docs:** `docs/memory.md`, the `Map failed: ` and `D3D12 now: ` rows.

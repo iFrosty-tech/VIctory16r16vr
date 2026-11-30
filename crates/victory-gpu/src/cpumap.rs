@@ -42,12 +42,13 @@ pub(crate) unsafe fn map(
     mapped
 }
 
-/// The log line of a failed `Map`: the caller's file and line, the HRESULT
-/// and its text.
+/// The log line of a failed `Map`: the caller's file and line, the HRESULT,
+/// the calling thread's name and system id, and the HRESULT's text.
 #[cfg(feature = "diagnostics")]
 fn failed_line(site: &std::panic::Location, e: &windows::core::Error) -> String {
+    let (thread, tid) = crate::copystat::calling_thread();
     format!(
-        "Map failed: site={}:{} hresult={:#010x} {}",
+        "Map failed: site={}:{} hresult={:#010x} thread={thread:?} tid={tid} {}",
         site.file(),
         site.line(),
         e.code().0 as u32,
@@ -111,6 +112,46 @@ mod tests {
         assert!(
             lines[0].starts_with(&expected),
             "{} does not start with {expected}",
+            lines[0]
+        );
+    }
+
+    /// A failed `map`'s line names the thread that called it, by its name
+    /// and its system id (T17.13).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_failed_maps_line_names_its_thread() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        let (site, tid) = std::thread::Builder::new()
+            .name("map-probe".into())
+            .spawn(|| {
+                let host = crate::host::host().expect("the host GPU");
+                let card = host.uav_buffer(256).expect("a buffer in the default heap");
+                let mut data = std::ptr::null_mut();
+                // The line of the `map` call, two lines below.
+                let site = format!("{}:{}", file!(), line!() + 2);
+                // SAFETY: a live buffer; mapping it fails.
+                let failed = unsafe { map(&card, None, &mut data) };
+                assert!(failed.is_err(), "the default heap is not mapped");
+                (site, crate::copystat::thread_id())
+            })
+            .expect("a thread")
+            .join()
+            .expect("it ran");
+        let lines: Vec<String> = FAILED
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .filter(|l| l.contains(&format!("site={site} ")))
+            .cloned()
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let thread = format!(" thread=\"map-probe\" tid={tid} ");
+        assert!(
+            lines[0].contains(&thread),
+            "{} does not name{thread}",
             lines[0]
         );
     }
