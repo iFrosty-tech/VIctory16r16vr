@@ -55,8 +55,6 @@ lighting that is too bright or too dark when walking indoors are next in line.
 
 ## Where it stands (2026-11-28)
 
-<img align="right" width="240" src="https://media.giphy.com/media/QMHoU66sBXqqLqYvGO/giphy.gif" alt="A cartoon dog sits in a burning room, sips coffee and says: this is fine">
-
 Two PCs, both on Windows 11, the Series X profile and ray tracing off.
 
 | | Dev PC | Target PC (the point of this repo) |
@@ -72,7 +70,11 @@ and a longer `TdrDelay` does not help. Every
 change aimed at the 16 GB PC is measured on a real run, the way
 [docs/memory.md](docs/memory.md) describes.
 
-<br clear="right">
+<p align="center">
+  <img width="320" src="https://media.giphy.com/media/QMHoU66sBXqqLqYvGO/giphy.gif" alt="A cartoon dog sits in a burning room, sips coffee and says: this is fine">
+  <br>
+  <sub>The 16 GB PC, minutes into every run so far.</sub>
+</p>
 
 **Frame time on the dev PC**, same city street, 7 ms per block:
 
@@ -127,9 +129,11 @@ scripts\play.ps1 -Exe <path of your copy's executable>
 **3. Before the first run**, ahead of time (both can be stopped and go on later):
 
 ```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
+target\diag\victory.exe shaders <the shader archives>   # translate every shader (minutes)
+target\diag\victory.exe warm --used                     # make the pipelines earlier runs drew with
 ```
+
+Run `warm --used` again after a new driver or build.
 
 | Launcher flag | What it does |
 |---|---|
@@ -163,22 +167,15 @@ own. On top of that, the process samples a **RAM band** every 50 ms, and the
 parts that make memory fastest brake by it.
 
 ```mermaid
-flowchart LR
-    T["Title threads<br/>record command lists"] -->|written down,<br/>not carried out| W["8 translator threads"]
-    W --> S["Submission thread<br/>prepares and joins"]
-    S --> Q["D3D12 queues"]
-    Q --> G[("16 GB card")]
-    B{{"RAM band, every 50 ms<br/>Calm · Watch · High · Floor"}}
-    B -.->|paces| X["Texture uploads"]
-    B -.->|caps, none new in Floor| H["Heap buffer pass copies"]
-    B -.->|admits| D["DirectStorage requests"]
-    B -.->|fewer in High and Floor| L["Lists in the air"]
-    B -.->|waits in Floor| W
-    X --> Q
+flowchart TB
+    B{{"RAM band, sampled every 50 ms<br/>Calm → Watch → High → Floor"}}
+    B -.-> X["Texture uploads<br/>paced"]
+    B -.-> H["Heap buffer pass copies<br/>capped, none new in Floor"]
+    B -.-> D["DirectStorage requests<br/>admitted by band"]
+    B -.-> L["Lists in the air<br/>fewer in High and Floor"]
+    B -.-> R["Threads recording new copies<br/>wait in Floor"]
     classDef band fill:#B3001B,stroke:#B3001B,color:#ffffff
-    classDef card fill:#FF6A00,stroke:#FF6A00,color:#1a1a1a
     class B band
-    class G card
 ```
 
 | Lever | What it does where little RAM limits the budgets |
@@ -223,7 +220,7 @@ In short; the reasons and the measurements are in [docs/findings.md](docs/findin
 
 ## Known issues
 
-<img align="right" width="240" src="https://media.giphy.com/media/13HgwGsXF0aiGY/giphy.gif" alt="Moss from The IT Crowd types calmly while the computer next to him is on fire">
+<img align="right" width="200" src="https://media.giphy.com/media/13HgwGsXF0aiGY/giphy.gif" alt="Moss from The IT Crowd types calmly while the computer next to him is on fire">
 
 - **On the 16 GB PC, the GPU is reset in the first minutes**, while the title
   loads. Under investigation; see [Where it stands](#where-it-stands-2026-11-28).
@@ -234,8 +231,6 @@ In short; the reasons and the measurements are in [docs/findings.md](docs/findin
 - The first run of a new build stutters while the driver makes pipelines
   (`victory warm` makes them ahead).
 - Recording a frame in the world makes the title's own watchdog end it.
-
-<br clear="right">
 
 ## Docs
 
@@ -273,8 +268,6 @@ commits taken from elsewhere name the commit and its author.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).
-
-<br clear="right">
 
 ## License
 
