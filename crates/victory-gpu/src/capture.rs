@@ -336,7 +336,7 @@ pub(crate) fn save_read_back(
     // SAFETY: the copy finished (every submission is waited for); the
     // mapping spans the footprint's rows.
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
+        if crate::cpumap::map(buffer, None, &mut data).is_err() {
             return;
         }
         let len = f.RowPitch as usize * f.Height as usize;
@@ -437,7 +437,7 @@ fn dump_one(
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished; the mapping spans the footprint's rows.
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
+        if crate::cpumap::map(&buffer, None, &mut data).is_err() {
             return;
         }
         let pitch = f.RowPitch as usize;
@@ -490,7 +490,7 @@ fn stencil_values(
     // SAFETY: the copy finished; the mapping spans the footprint's rows of
     // one byte a texel, the last row without its padding.
     unsafe {
-        if h == 0 || w == 0 || buffer.Map(0, None, Some(&mut data)).is_err() {
+        if h == 0 || w == 0 || crate::cpumap::map(buffer, None, &mut data).is_err() {
             return;
         }
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * (h - 1) + w);
@@ -835,7 +835,7 @@ pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
     let mut data = std::ptr::null_mut();
     // SAFETY: the copies finished (every submission is waited for).
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
+        if crate::cpumap::map(buffer, None, &mut data).is_err() {
             return false;
         }
         let bytes =

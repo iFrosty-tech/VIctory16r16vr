@@ -642,7 +642,7 @@ impl Capture {
             let (live, through) = if res.seen == Seen::Cached {
                 let mut data = std::ptr::null_mut();
                 // SAFETY: a live buffer in memory the CPU sees.
-                unsafe { object.Map(0, None, Some(&mut data))? };
+                unsafe { crate::cpumap::map(&object, None, &mut data)? };
                 (data.cast::<u8>().cast_const(), None)
             } else {
                 let room = self.blocks.iter().position(|b| b.3 + size as u64 <= b.2);

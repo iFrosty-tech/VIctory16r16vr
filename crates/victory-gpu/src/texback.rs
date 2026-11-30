@@ -220,7 +220,7 @@ pub(crate) fn land(back: &Back) {
     let mut data = std::ptr::null_mut();
     // SAFETY: our read-back buffer, written by the list that has run.
     unsafe {
-        if back.buffer.Map(0, None, Some(&mut data)).is_err() || data.is_null() {
+        if crate::cpumap::map(&back.buffer, None, &mut data).is_err() || data.is_null() {
             return;
         }
     }

@@ -1222,6 +1222,11 @@ fn create() -> windows::core::Result<Host> {
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
+        // Each message logged when it comes, too, not only at the read-out.
+        #[cfg(feature = "diagnostics")]
+        if let Some(queue) = &messages {
+            arrival::log_on_arrival(queue);
+        }
         let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
             Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
             ..Default::default()
@@ -4753,6 +4758,8 @@ fn late_line(frames: f64) {
     }
 }
 
+#[cfg(feature = "diagnostics")]
+mod arrival;
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
@@ -4936,7 +4943,7 @@ fn read_backs(list: &HostList) {
         // run; the title's destination holds every row (checked when the
         // copy was recorded).
         unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
+            if crate::cpumap::map(buffer, None, &mut data).is_ok() && !data.is_null() {
                 let from = data.cast::<u8>().cast_const();
                 for line in 0..*rows {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
@@ -7451,7 +7458,7 @@ impl HostList {
         let range = D3D12_RANGE { Begin: 0, End: (count + 1) * 8 };
         // SAFETY: a read-back buffer the finished list resolved into.
         let stamps: Vec<u64> = unsafe {
-            if back.Map(0, Some(&range), Some(&mut data)).is_err() {
+            if crate::cpumap::map(back, Some(&range), &mut data).is_err() {
                 return Vec::new();
             }
             let s = std::slice::from_raw_parts(data.cast::<u64>(), count + 1).to_vec();
@@ -10520,7 +10527,7 @@ impl Host {
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
-                    b.Map(0, None, Some(&mut data))
+                    crate::cpumap::map(b, None, &mut data)
                 })
         };
         #[cfg(feature = "diagnostics")]
@@ -11639,7 +11646,7 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
                     mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
+                    crate::cpumap::map(b, None, &mut data)
                 })
         };
         #[cfg(feature = "diagnostics")]
@@ -11729,7 +11736,7 @@ impl Host {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
                     resident(&self.device, b)?;
                     mapped(&self.device)?;
-                    b.Map(0, None, Some(&mut data))
+                    crate::cpumap::map(b, None, &mut data)
                 })
         };
         match made {

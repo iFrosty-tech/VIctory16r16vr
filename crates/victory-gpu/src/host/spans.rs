@@ -119,7 +119,7 @@ impl Host {
             let heap = heap.ok_or_else(windows::core::Error::empty)?;
             let back = self.read_back_buffer(16 * SPANS as u64).ok_or_else(windows::core::Error::empty)?;
             let mut data = std::ptr::null_mut();
-            back.Map(0, None, Some(&mut data))?;
+            crate::cpumap::map(&back, None, &mut data)?;
             std::ptr::write_bytes(data.cast::<u8>(), 0, 16 * SPANS);
             let allocator: ID3D12CommandAllocator = device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
             let mut lists = Vec::with_capacity(2 * SPANS);

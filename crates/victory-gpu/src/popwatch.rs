@@ -325,7 +325,7 @@ fn watch(from: &mpsc::Receiver<Job>) {
         let mut data = std::ptr::null_mut();
         // SAFETY: the copy has run; the mapping spans the footprint's rows.
         let rgb = unsafe {
-            if !(rgba || bgra) || job.taken.buffer.Map(0, None, Some(&mut data)).is_err() {
+            if !(rgba || bgra) || crate::cpumap::map(&job.taken.buffer, None, &mut data).is_err() {
                 WAITING.fetch_sub(1, Relaxed);
                 continue;
             }

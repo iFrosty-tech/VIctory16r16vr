@@ -146,7 +146,7 @@ pub(super) fn buffer(
         )?;
         let made = made.ok_or_else(windows::core::Error::empty)?;
         if kind == D3D12_HEAP_TYPE_UPLOAD || kind == D3D12_HEAP_TYPE_READBACK {
-            made.Map(0, None, Some(&mut data))?;
+            crate::cpumap::map(&made, None, &mut data)?;
         }
         Ok((made, data.cast()))
     }
