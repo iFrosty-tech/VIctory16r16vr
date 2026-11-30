@@ -1,13 +1,50 @@
-# VIctory on an RX 7900 XTX
+<p align="center">
+  <img src="https://capsule-render.vercel.app/api?type=waving&height=220&color=0:1a0505,55:b3001b,100:ff6a00&text=VIctory16r16vr&fontColor=ffffff&fontSize=64&fontAlignY=36&desc=16%20GB%20of%20RAM%20%C2%B7%2016%20GB%20of%20VRAM%20%C2%B7%20porting%2C%20not%20emulating&descAlignY=58&descSize=18&animation=fadeIn" alt="VIctory16r16vr: 16 GB of RAM, 16 GB of VRAM, porting, not emulating" width="100%">
+</p>
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files the user supplies.
+<p align="center">
+  <img src="https://readme-typing-svg.demolab.com?font=JetBrains+Mono&weight=600&size=20&duration=2800&pause=900&color=FF6A00&center=true&vCenter=true&width=640&lines=Porting%2C+not+emulating.;280+ms+%E2%86%92+53+ms+a+frame.+Next+stop%3A+33.;Fit+a+Series+X+run+in+16+GB+of+RAM.;Shaders+translated+ahead+of+time." alt="Porting, not emulating. 280 ms to 53 ms a frame, next stop 33. Fit a Series X run in 16 GB of RAM. Shaders translated ahead of time.">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/RAM-16%20GB-B3001B?style=for-the-badge&labelColor=1a1a1a" alt="RAM: 16 GB">
+  <img src="https://img.shields.io/badge/VRAM-16%20GB-D7261E?style=for-the-badge&labelColor=1a1a1a" alt="VRAM: 16 GB">
+  <img src="https://img.shields.io/badge/target-30%20fps%2B-FF6A00?style=for-the-badge&labelColor=1a1a1a" alt="Target: 30 fps or more">
+  <img src="https://img.shields.io/badge/ray%20tracing-off%20by%20default-FFB000?style=for-the-badge&labelColor=1a1a1a" alt="Ray tracing: off by default">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/Rust-pinned%20toolchain-3a3a3a?style=flat-square&logo=rust&logoColor=white&labelColor=1a1a1a" alt="Rust, pinned toolchain">
+  <img src="https://img.shields.io/badge/Direct3D%2012-SM%206.6%20%2B%20mesh%20shaders-3a3a3a?style=flat-square&labelColor=1a1a1a" alt="Direct3D 12, shader model 6.6 and mesh shaders">
+  <img src="https://img.shields.io/badge/Windows%2010%20%2F%2011-x64%20%2B%20AVX2-3a3a3a?style=flat-square&labelColor=1a1a1a" alt="Windows 10 or 11, x64 with AVX2">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-3a3a3a?style=flat-square&labelColor=1a1a1a" alt="License: GPL-3.0-or-later"></a>
+  <img src="https://img.shields.io/badge/game%20files-none%20in%20here-3a3a3a?style=flat-square&labelColor=1a1a1a" alt="Game files: none in here">
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/github/last-commit/iFrosty-tech/VIctory16r16vr?style=flat-square&color=FF6A00&labelColor=1a1a1a" alt="Last commit">
+  <img src="https://img.shields.io/github/repo-size/iFrosty-tech/VIctory16r16vr?style=flat-square&color=FF6A00&labelColor=1a1a1a" alt="Repository size">
+  <img src="https://img.shields.io/github/stars/iFrosty-tech/VIctory16r16vr?style=flat-square&color=FF6A00&labelColor=1a1a1a" alt="Stars">
+  <a href="docs/memory.md"><img src="https://img.shields.io/badge/download%20more-RAM-B3001B?style=flat-square&labelColor=1a1a1a" alt="Download more RAM (we can't, so we measure it)"></a>
+  <img src="https://img.shields.io/badge/works-on%20my%20machine%E2%84%A2-FFB000?style=flat-square&labelColor=1a1a1a" alt="Works on my machine">
+</p>
+
+---
+
+**VIctory16r16vr** is a fork of [VIctory](https://github.com/Marvisak/VIctory), a
+compatibility layer that runs an Xbox Series title natively on Windows from files
+the user supplies. This fork has one job: make that title playable on a PC with
+**16 GB of RAM and a 16 GB card**.
+
+> [!IMPORTANT]
+> **This repository contains no game files, code or assets.** You need your own
+> copy of the game. It is not affiliated with or endorsed by the game's developer
+> or publisher.
 
 ## The goal
 
-**A stable 30 fps or more without ray tracing, then as high a frame rate and as
-low frame times as the PC allows**, on an AMD RX 7900 XTX first and on PCs with
-32 GB (later 16 GB) of RAM.
+**A stable 30 fps or more without ray tracing on a 16 GB PC, then as high a frame
+rate and as low frame times as the PC allows.**
 
 The way there is **porting, not emulating**: patching the title's renderer so it
 behaves the way a PC renderer does, rather than having the layer watch and copy
@@ -16,23 +53,38 @@ into a versioned store that is kept between builds. Ray tracing stays optional
 and off by default. The picture comes after the frame rate: texture pop-in and
 lighting that is too bright or too dark when walking indoors are next in line.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's developer
-or publisher.
+## Where it stands (2026-11-28)
 
-## Where it stands (2026-11-26)
+<img align="right" width="240" src="https://media.giphy.com/media/QMHoU66sBXqqLqYvGO/giphy.gif" alt="A cartoon dog sits in a burning room, sips coffee and says: this is fine">
 
-Tested on one machine only: Windows 11, Intel i9-12900K, 64 GB RAM, Radeon
-RX 7900 XTX, the Series X profile, ray tracing off.
+Two PCs, both on Windows 11, the Series X profile and ray tracing off.
 
-| | |
-|---|---|
-| City street, renderer patches 1+2 on | about 53 ms a frame (about 19 fps) |
-| Same scene before the patches | 57-75 ms (13-17 fps) |
-| Shaders the title uses that translate | all of them (25,790 of 25,985; the rest are unused geometry shaders) |
-| Memory | about 35 GB of private memory: **64 GB of RAM recommended** for now |
+| | Dev PC | Target PC (the point of this repo) |
+|---|---|---|
+| CPU | Intel i9-12900K | Intel i9-9900K |
+| RAM | 64 GB | **16 GB** |
+| GPU | Radeon RX 7900 XTX | Radeon **RX 6800 16 GB** |
+| State | Runs: city street at about 53 ms a frame (about 19 fps), about 35 GB of private memory | Loses the GPU (a device reset) in the first minutes, while the title loads |
 
-It started at 280 ms a frame in the same scenes three days earlier.
+On the target PC, the lead is free physical RAM running out during a loading
+burst: commit is not what runs out (a larger pagefile resets at the same point),
+and a longer `TdrDelay` does not help. Every
+change aimed at the 16 GB PC is measured on a real run, the way
+[docs/memory.md](docs/memory.md) describes.
+
+<br clear="right">
+
+**Frame time on the dev PC**, same city street, 7 ms per block:
+
+```text
+where it started, day 0        280 ms  ████████████████████████████████████████
+before the renderer patches  57-75 ms  ████████░░░
+renderer patches 1 + 2 on      ~53 ms  ███████▋   ← you are here
+the goal: 30 fps              33.3 ms  ████▊
+```
+
+Shaders the title uses that translate: **all of them** (25,790 of 25,985; the
+rest are unused geometry shaders).
 
 ### Renderer patches (off by default while they are tested)
 
@@ -41,35 +93,55 @@ It started at 280 ms a frame in the same scenes three days earlier.
 | `VICTORY_PORT_CONSTANTS=1` | The title's 174 MB constants heap is read by the card where the title writes it: no uploads, no fills |
 | `VICTORY_PORT_DESCRIPTORS=1` | The title's descriptor-table stores are patched (byte-checked) to report the slots they write, instead of a scan of ~600,000 slots a frame |
 
-What is known to be wrong:
-
-- Trees, signs and far objects flicker in the distance in some places.
-- Lighting is too bright or too dark after walking indoors, until the title has
-  run for a while; rooms with little direct light are too dark without `-RayTracing`.
-- Textures of what just came into view appear late while the title streams.
-- The first run of a new build stutters while the driver makes pipelines
-  (`victory warm` makes them ahead).
-- Recording a frame in the world makes the title's own watchdog end it.
-
-## How to run it
+## Quick start
 
 You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
 model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
 tools, and your own dump of the title.
 
+**1. Get the code and point it at your files**
+
 ```powershell
 git clone https://github.com/iFrosty-tech/VIctory16r16vr
 cd VIctory16r16vr
 copy victory.example.toml victory.toml      # then set your paths, outside this folder
+```
+
+**2. Build and play**
+
+On a PC with 16 GB of RAM, use the release build and `-LowRam` (no
+device-removed data):
+
+```powershell
+cargo build --locked --release -p victory
+scripts\play.ps1 -Exe <path of your copy's executable> -LowRam
+```
+
+On a larger PC, the diagnostics build:
+
+```powershell
 cargo build --locked --profile diag -p victory --features diagnostics
 scripts\play.ps1 -Exe <path of your copy's executable>
 ```
 
-`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
-On a PC with 16 GB of RAM, add `-LowRam`: the release build
-(`cargo build --locked --release -p victory`) without device-removed data
-([docs/memory.md](docs/memory.md)).
+**3. Before the first run**, ahead of time (both can be stopped and go on later):
+
+```powershell
+target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
+target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
+```
+
+| Launcher flag | What it does |
+|---|---|
+| `-Safe` | Leaves out the newest, faster ways. Try it first when something is wrong |
+| `-RayTracing` | Turns the title's ray-traced indirect light on: lit interiors, about a third slower |
+| `-LowRam` | For a PC with 16 GB of RAM: the release build, without device-removed data |
+| `-Build diag` | With `-LowRam`, keeps the memory lines to measure a run ([docs/memory.md](docs/memory.md)) |
+
+<details>
+<summary><b>Hybrid graphics: picking the adapter</b></summary>
+
+<br>
 
 On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
 high-performance adapter with Shader Model 6.6. The runtime logs its adapter
@@ -78,18 +150,54 @@ name, PCI vendor and device IDs, and dedicated VRAM. Set
 name to select it explicitly. With the launcher, pass
 `-More @{VICTORY_D3D12_ADAPTER='NVIDIA'}`.
 
-Before the first run, ahead of time (both can be stopped and go on later):
-
-```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
-```
+</details>
 
 Commands, debugging switches and upstream's own description:
 [docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
 described in a comment where it is read.
 
-## What is different here
+## The 16 GB diet
+
+With 20 GiB of RAM or less, a run switches to the budgets of a smaller PC on its
+own. On top of that, the process samples a **RAM band** every 50 ms, and the
+parts that make memory fastest brake by it.
+
+```mermaid
+flowchart LR
+    T["Title threads<br/>record command lists"] -->|written down,<br/>not carried out| W["8 translator threads"]
+    W --> S["Submission thread<br/>prepares and joins"]
+    S --> Q["D3D12 queues"]
+    Q --> G[("16 GB card")]
+    B{{"RAM band, every 50 ms<br/>Calm · Watch · High · Floor"}}
+    B -.->|paces| X["Texture uploads"]
+    B -.->|caps, none new in Floor| H["Heap buffer pass copies"]
+    B -.->|admits| D["DirectStorage requests"]
+    B -.->|fewer in High and Floor| L["Lists in the air"]
+    B -.->|waits in Floor| W
+    X --> Q
+    classDef band fill:#B3001B,stroke:#B3001B,color:#ffffff
+    classDef card fill:#FF6A00,stroke:#FF6A00,color:#1a1a1a
+    class B band
+    class G card
+```
+
+| Lever | What it does where little RAM limits the budgets |
+|---|---|
+| Smaller budgets | Less send memory (256 MiB instead of 768 MiB), fewer idle staging blocks and snapshot buffers, smaller windows of title memory |
+| Fewer workers | At most 4 for pipelines, DirectStorage and `victory warm` |
+| Card-side copies | Windows of title memory, and copies of title buffers no shader writes, stay on the card alone or in card memory the CPU maps |
+| Let go early | Host lists idle in the pool, relay and read-back buffers unused for 2 s, shaders' host code once the workers drain |
+| The RAM band | Textures paced, heap buffer pass copies capped (none new in Floor), DirectStorage requests admitted by band, fewer lists in the air in High and Floor, a thread that records new copies waits in Floor |
+| Measure it | A pressure trace every 250 ms and a GPU heartbeat on a copy queue of its own, in diagnostics builds |
+
+Frames that keep to the interval are also presented on the display's refresh.
+The switches, the budgets and how to compare two runs:
+[docs/memory.md](docs/memory.md).
+
+<details>
+<summary><b>What else is different from upstream</b></summary>
+
+<br>
 
 In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
 
@@ -111,7 +219,39 @@ In short; the reasons and the measurements are in [docs/findings.md](docs/findin
 - **Frame record and replay** with per-pass times and shader variants compared
   turn by turn ([docs/replay.md](docs/replay.md)).
 
+</details>
+
+## Known issues
+
+<img align="right" width="240" src="https://media.giphy.com/media/13HgwGsXF0aiGY/giphy.gif" alt="Moss from The IT Crowd types calmly while the computer next to him is on fire">
+
+- **On the 16 GB PC, the GPU is reset in the first minutes**, while the title
+  loads. Under investigation; see [Where it stands](#where-it-stands-2026-11-28).
+- Trees, signs and far objects flicker in the distance in some places.
+- Lighting is too bright or too dark after walking indoors, until the title has
+  run for a while; rooms with little direct light are too dark without `-RayTracing`.
+- Textures of what just came into view appear late while the title streams.
+- The first run of a new build stutters while the driver makes pipelines
+  (`victory warm` makes them ahead).
+- Recording a frame in the world makes the title's own watchdog end it.
+
+<br clear="right">
+
+## Docs
+
+| Read | When you want |
+|---|---|
+| [docs/memory.md](docs/memory.md) | To measure what a run holds in memory and compare two runs |
+| [docs/findings.md](docs/findings.md) | The reasons and measurements behind every change |
+| [docs/architecture.md](docs/architecture.md) | How the layer is put together |
+| [docs/replay.md](docs/replay.md) | Frame record and replay, per-pass times |
+| [docs/fork-ray-tracing.md](docs/fork-ray-tracing.md) | The ray tracing path |
+| [docs/README-fxceless.md](docs/README-fxceless.md) | Commands, debugging switches, upstream's description |
+| [docs/asset-policy.md](docs/asset-policy.md) | What may and may not be committed |
+
 ## Credits
+
+<img align="right" width="200" src="https://media.giphy.com/media/LmNwrBhejkK9EFP504/giphy.gif" alt="A cat types furiously on a laptop">
 
 This is a tree of other people's work with more on top. The history is kept, and
 commits taken from elsewhere name the commit and its author.
@@ -134,7 +274,13 @@ commits taken from elsewhere name the commit and its author.
   title behaves under another layer; no code of it is here.
 - This fork's changes were made with [Claude Code](https://claude.com/claude-code).
 
+<br clear="right">
+
 ## License
 
 GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
 covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+
+<p align="center">
+  <img src="https://capsule-render.vercel.app/api?type=waving&height=120&section=footer&color=0:ff6a00,45:b3001b,100:1a0505" alt="" width="100%">
+</p>
