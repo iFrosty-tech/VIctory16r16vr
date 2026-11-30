@@ -612,10 +612,12 @@ pub(crate) fn retire_resource(object: ID3D12Resource) {
 
 /// How many submissions later than it could (the last one that may use it
 /// has finished) an object let go is dropped, and a host list that has run
-/// is reset, about two frames: the device losses of the night of 2026-11-25
+/// is reset, about two frames ([`bury_lag_default`]: less where little RAM
+/// limits the budgets): the device losses of the night of 2026-11-25
 /// were page faults in memory nothing of ours named any more, at no command
 /// in particular. Objects let go while nothing runs wait as well: lists
-/// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
+/// recorded and not yet sent may name them. `VICTORY_BURY_LAG=<n>` sets it;
+/// `0`: not.
 fn bury_lag() -> u64 {
     static LAG: OnceLock<u64> = OnceLock::new();
     *LAG.get_or_init(|| {
@@ -625,11 +627,15 @@ fn bury_lag() -> u64 {
     })
 }
 
-/// 16 only where it was before, with `VICTORY_RESIDENCY=1` on a smaller PC:
-/// the budgets that little RAM limits on its own keep 64, until a run shows
-/// 16 holds without device losses.
-fn bury_lag_default(residency: bool, limited: bool) -> u64 {
-    if residency && limited { 16 } else { 64 }
+/// 16 where little RAM limits the budgets, with or without
+/// `VICTORY_RESIDENCY=1`; 64 elsewhere. On a PC of 16 GB a lag of 64 kept
+/// some 540 lists buried at the loading burst's draw-time wave, each with
+/// its allocator and its upload memory, and every such run lost the device
+/// about 10 s after the wave (runs 14–23 of the 16 GB plan). With 16, some
+/// 150–210 lists were buried, and runs 24 and 25 went through the wave and
+/// drew the world for four minutes with no device loss (part 2, L7 and L8).
+fn bury_lag_default(_residency: bool, limited: bool) -> u64 {
+    if limited { 16 } else { 64 }
 }
 
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
@@ -12940,12 +12946,16 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 
     #[test]
-    fn the_bury_lag_stays_64_when_little_ram_limits_the_budgets() {
-        assert_eq!(super::bury_lag_default(false, true), 64);
-        assert_eq!(super::bury_lag_default(false, false), 64);
-        assert_eq!(super::bury_lag_default(true, false), 64);
+    fn little_ram_buries_lists_16_submissions_late() {
+        assert_eq!(super::bury_lag_default(false, true), 16);
         // `VICTORY_RESIDENCY=1` on a smaller PC, as before.
         assert_eq!(super::bury_lag_default(true, true), 16);
+    }
+
+    #[test]
+    fn enough_ram_buries_lists_64_submissions_late() {
+        assert_eq!(super::bury_lag_default(false, false), 64);
+        assert_eq!(super::bury_lag_default(true, false), 64);
     }
 
     #[test]

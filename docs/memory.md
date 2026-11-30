@@ -288,8 +288,16 @@ sweep lets each go once it has been unused for 2 s, and the next fetch makes
 it again (`crates/victory-gpu/src/host.rs`, `fetch_buffer_stale`). A fetch
 runs under a lock that the sweep only tries, so a buffer is never let go
 during a fetch.
-The bury lag stays 64 and the spare scratch 1 GiB: both guard against device
-losses. Outside a run, `victory warm` starts at most 4 processes at once
+A host list that has run, and what a submission let go, wait 16 submissions
+instead of 64 before they are reset or dropped (the bury lag,
+`crates/victory-gpu/src/host.rs`, `bury_lag_default`): with 64, some 540
+lists, each with its allocator and its upload memory, were buried at the
+loading burst's draw-time wave, and every run on a 16 GB PC lost the device
+about 10 s later; with 16, some 150–210, and the runs went on.
+`VICTORY_BURY_LAG=64` keeps the larger PC's lag. The lag guards against
+device losses (reads of memory given back while work in flight still names
+it), so a device loss on such a PC is worth a run with it. The spare scratch
+stays 1 GiB, as it guards against them too. Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number
 (`apps/victory/src/warm.rs`).
 `VICTORY_RESIDENCY_LIMITED=0` keeps the budgets of a larger PC: use it for the
