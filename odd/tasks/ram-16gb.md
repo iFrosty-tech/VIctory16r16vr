@@ -466,7 +466,7 @@ Host textures are DEFAULT-heap allocations in VRAM. They count against commit, n
   - **Route:** inline by the parent (one unit, no writer reason; L117).
   - **Run:** run 19 with the user's go, using the script of runs 16 and 18 on a diagnostics build of this branch with `VICTORY_D3D12_DEBUG=1`. TdrDelay did not move the reset (L113), so it may be the default again. The run reads which site's `Map` fails and when, against the heartbeat and the removal.
 
-- [ ] **T17.13** S12,A20 · Name the calling thread on the `Map failed:` and `D3D12 now:` lines (diagnostics builds only).
+- [ ] **T17.13** S12,A20 · Name the calling thread on the `Map failed:` and `D3D12 now:` lines (diagnostics builds only). Built: `e9c600c` (L123); run 20 prepared, waiting for the user's go (L122).
   - **Problem (L120):** in run 19 the four id 834 messages came 1.0 s before the removal, but no `Map` of ours failed. The kernel call that ran out of memory is inside the runtime or the driver, and the line does not say which thread made it. Our threads are named (`victory-submit`, `victory-relay`, `victory-pace`, `title-main` and others).
   - **Behaviour:** `Map failed: site=<file>:<line> hresult=<0x…> thread="<name>" tid=<id> <message>`; `D3D12 now: <text>` gains `thread="<name>" tid=<id>` beside `id` and `severity`. The thread's name is `"unnamed"` without one. The id is `copystat::thread_id` (`GetCurrentThreadId`), which is reused, not copied. The name is the system's thread description (`GetThreadDescription`), not `std::thread::current()`, which panics when the layer calls back while the process ends (L123).
   - **Surface:** `crates/victory-gpu/src/cpumap.rs`, `crates/victory-gpu/src/host/arrival.rs`, `crates/victory-gpu/src/copystat.rs` (`thread_id` made `pub(crate)`, new `calling_thread`), `docs/memory.md` (the two rows).
@@ -1451,3 +1451,6 @@ Host textures are DEFAULT-heap allocations in VRAM. They count against commit, n
     - `cargo test --workspace --all-features --no-fail-fast -- --test-threads=1`: 1304 passed, 1 failed, 50 ignored. The failure is the known `views_are_made_beside_the_heap_and_copied_in` (L118).
     - The plain build's code is unchanged: every change is under `diagnostics`.
   - **Docs:** `docs/memory.md`, the `Map failed: ` and `D3D12 now: ` rows.
+  - **Commit:** `e9c600c`.
+  - **Diag build:** `cargo build --locked --profile diag -p victory --features diagnostics`, 55 s, clean. `target\diag\victory.exe` is 15,063,040 bytes, built 20:07 local; no source is newer.
+  - **Run 20 prepared, not launched (L122):** `run20-threads.sh` is `run19-map-log.sh` with its output in `run20-threads\` (counters copied; the name was checked free). The diff is the header line, the folder and the log name. It waits for the user's go, with the PC free.
