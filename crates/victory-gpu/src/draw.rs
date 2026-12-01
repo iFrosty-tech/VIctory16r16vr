@@ -686,8 +686,9 @@ fn heap_pass_budget() -> (Option<u64>, Option<crate::host::RamBand>) {
 pub(crate) const HEAP_PASS_FLOOR_SWITCH: &str = "VICTORY_PACE_HEAP_PASS";
 
 /// Whether T17.6's brake acts: the band `pace::brake` gave for
-/// [`HEAP_PASS_FLOOR_SWITCH`] is Floor. No band (not pacing, the switch at
-/// `0`, or before the first sample), Calm, Watch and High do not.
+/// [`HEAP_PASS_FLOOR_SWITCH`] is Floor. No band (not pacing, the switch
+/// unset or not `1`, or before the first sample), Calm, Watch and High do
+/// not.
 fn heap_pass_floor(band: Option<crate::pace::Band>) -> bool {
     band == Some(crate::pace::Band::Floor)
 }
@@ -2819,8 +2820,9 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         // With the brake on textures picked by index (T17.5; `brake`: the
-        // process band where little RAM limits the budgets, else `None` and
-        // the pass as before), none are made in the Floor band either
+        // process band where little RAM limits the budgets and
+        // `VICTORY_PACE_TEXTURES=1`, else `None` and the pass as before, the
+        // default), none are made in the Floor band either
         // (`resource::picked_room`), but for a draw of the title's bake.
         let brake = crate::residency::texture_brake();
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);

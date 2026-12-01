@@ -4644,8 +4644,8 @@ float4 lit() : SV_Target { return 1.0; }
         assert!(!picked_room(false, Some(Band::Floor), false));
     }
 
-    /// Outside the Floor band, with no band (not pacing, or a switch at
-    /// `0`), and for a draw of the title's bake, the card alone decides, as
+    /// Outside the Floor band, with no band (not pacing, or the switch
+    /// unset or not `1`), and for a draw of the title's bake, the card alone decides, as
     /// before.
     #[test]
     fn outside_the_floor_band_the_card_alone_decides() {

@@ -88,10 +88,10 @@ slots whose copy is not there stay null and the next pass looks at them first.
 It is off by default, since on a 16 GB PC the band stays in Floor all through
 play, so those slots stayed null all through play: with it and the brake on
 textures picked by index (below), the room around the player was drawn black
-for the whole of a 45-minute run, and with both off it was drawn, at 104 ms a
-frame against 111, for 0.9 GB more of the PC's memory shared with the card
-(part 2 of the 16 GB plan, runs 35 and 36). Until the thread's first sample, they
-sample on their own. Each change logs a `memory, pace:` line (below), in
+for the whole of a 45-minute run (part 2 of the 16 GB plan, run 33), and with
+both off it was drawn, at 104 ms a frame against 111, for 0.9 GB more of the
+PC's memory shared with the card (runs 35 and 36). Until the thread's first
+sample, the heap pass and the sweep sample on their own. Each change logs a `memory, pace:` line (below), in
 every build. `VICTORY_PACE=0` starts no thread: each samples on its own, as
 on a larger PC, and every brake that reads this band is off.
 
