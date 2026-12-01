@@ -915,14 +915,17 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             opened = host.try_reset();
             state.reset(pipeline);
         });
-        if opened.is_err() {
+        if let Err(e) = opened {
             // On shared allocators with none to open on: the host list
             // goes, left closed holding none, as one not made at all.
             // SAFETY: the title passes one of our lists, and neither
             // records into it nor submits it during its reset.
             let list = unsafe { &mut *this.cast_mut().cast::<List>() };
             drop(list.host.take());
-            no_host_list_at_reset();
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(error = %e, "no shared allocator for a list at its reset: what it records is left out")
+            });
         }
     }
     crate::pipeline::bound(pipeline);
@@ -931,8 +934,8 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
     S_OK
 }
 
-/// A title list has no host list from its reset (making or opening one
-/// fails when the PC is out of memory). A shortcut: the list records
+/// A title list has no host list from its reset (making one fails when
+/// the PC is out of memory). A shortcut: the list records
 /// nothing until its next reset (its commands are left out, its waits
 /// stand nowhere, its bottom-of-pipe writes are done at once).
 #[cfg(windows)]

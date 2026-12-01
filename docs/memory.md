@@ -378,14 +378,17 @@ relying on it.
   on shared ones (`host_lists_on_shared_allocators_take_less_shared_memory`,
   an ignored test); in runs 41 and 42 about 150 were alive for some 1,100
   host lists, and the memory shared with the card was about 1 GB lower. A
-  list that finds no allocator to open on (none free, and making one fails
-  when the PC is out of memory) does not end the run: one taken from the
-  pool goes, and a title list reset then has no host list and records
-  nothing until its next reset, as when a new host list cannot be made;
-  the card's steps are done without the card's list, and the present skips
-  that frame (each logs it once, `no shared allocator …` or `no host list
-  for a list at its reset`; part 3 of the plan, T20.3c). The `memory, host
-  lists:` line then ends with the shared allocators (see below).
+  list that finds no allocator to open on (none filling or free, and making
+  one fails when the PC is out of memory) does not end the run: one taken
+  from the pool goes; a title list reset then has no host list and records
+  nothing, as when a new host list cannot be made (where little RAM limits
+  the budgets it takes one again at its next reset); the card's steps are
+  done without the card's list; and the present skips that frame. The pool
+  and the present log it once each (`no shared allocator …`), the title
+  list's reset once with its error (`no shared allocator for a list at its
+  reset`), and the card's steps count it among those refused (part 3 of the plan,
+  T20.3c). The `memory, host lists:` line then ends with the shared
+  allocators (see below).
 
 ## Running
 
@@ -431,7 +434,7 @@ the highest value seen for the process figures.
 | `memory map (` | Committed bytes by kind and how much of each is in physical memory. |
 | `memory map, other private allocations by size` | The rest, grouped by allocation size: the sizes name their owners. |
 | `memory, what holds it: ` | Host lists, their scratch chunks and upload buffers, windows of title memory, our own allocations. |
-| `memory, host lists: ` | Host lists by where they are, the calls they record, those the sweep destroyed, and those open now with, of them, those with nothing recorded since they were opened: they size what host lists sharing allocators would give back (see below). With `VICTORY_SHARED_ALLOCATORS=1`, then the allocators they share: alive, open, filling, full and free. |
+| `memory, host lists: ` | Host lists by where they are, the calls they record, those the sweep destroyed, and those open now with, of them, those with nothing recorded since they were opened: they size what host lists sharing allocators would give back (see below). Where host lists share allocators (`VICTORY_SHARED_ALLOCATORS`, above), then the allocators they share: alive, open, filling, full and free. |
 | `memory, window holders: ` | What keeps windows of title memory from the sweep that lets idle ones go. Clones of a window: the heap buffer pass, buried lists (settled flights not given back yet), lists of flights still in the line, the card's plans and steps, and elsewhere (lists being recorded or queued). References to its buffer: slots of the title's heap, our dynamic slots, lists in the line, other references (retired, per-thread views). Then a recent ask. A window may have several holders. "Free to go" is what the next sweep may let go (none with `VICTORY_SWEEP=0`); "held by the heap pass and the title's slots alone" is what nothing else holds. "Left out" names what was busy and not counted. A list lets its refreshes of windows go when it lands, so buried lists hold windows only through what their shaders write, their root views and their copies done on the card. |
 | `memory by category` | The summary by category (approximate and overlapping, not a sum). |
 | `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did; the process band's Floor shows as `high`, with High's budget; with `VICTORY_PACE_HEAP_PASS=1`, with `budget_mb=0`: no new copies in Floor). Such lines for many seconds in a row mean slots read as zeros that long. |
