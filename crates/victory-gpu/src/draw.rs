@@ -680,12 +680,15 @@ fn heap_pass_budget() -> (Option<u64>, Option<crate::host::RamBand>) {
     )
 }
 
-/// The switch of T17.6's brake: no new heap pass copies in the Floor band.
-const HEAP_PASS_FLOOR_SWITCH: &str = "VICTORY_PACE_HEAP_PASS";
+/// The switch of T17.6's brake: no new heap pass copies in the Floor band;
+/// on only at `1` ([`crate::pace::brake`]), since on a 16 GB PC the band stays
+/// in Floor all through play and the slots it held back stayed null.
+pub(crate) const HEAP_PASS_FLOOR_SWITCH: &str = "VICTORY_PACE_HEAP_PASS";
 
 /// Whether T17.6's brake acts: the band `pace::brake` gave for
-/// [`HEAP_PASS_FLOOR_SWITCH`] is Floor. No band (not pacing, the switch at
-/// `0`, or before the first sample), Calm, Watch and High do not.
+/// [`HEAP_PASS_FLOOR_SWITCH`] is Floor. No band (not pacing, the switch
+/// unset or not `1`, or before the first sample), Calm, Watch and High do
+/// not.
 fn heap_pass_floor(band: Option<crate::pace::Band>) -> bool {
     band == Some(crate::pace::Band::Floor)
 }
@@ -696,8 +699,8 @@ fn heap_pass_floor(band: Option<crate::pace::Band>) -> bool {
 /// pass makes no new copies, a budget of 0. Its slots whose copy is not there
 /// stay null and the next pass looks at them first (S8), so the pass adds no
 /// RAM while free RAM or commit headroom is under 1 GiB. A set
-/// `VICTORY_HEAP_PASS_MB` still wins, and `VICTORY_PACE_HEAP_PASS=0` or
-/// `VICTORY_PACE=0` keep the band's budget.
+/// `VICTORY_HEAP_PASS_MB` still wins, and `VICTORY_PACE_HEAP_PASS` unset or
+/// not `1` (the default), or `VICTORY_PACE=0`, keep the band's budget.
 fn paced_pass_budget(
     asked: Option<&str>,
     limited: bool,
@@ -2817,8 +2820,9 @@ impl State {
         // returned here, and a slot whose texture had been streamed out
         // kept its host copy for as long as the card was full).
         // With the brake on textures picked by index (T17.5; `brake`: the
-        // process band where little RAM limits the budgets, else `None` and
-        // the pass as before), none are made in the Floor band either
+        // process band where little RAM limits the budgets and
+        // `VICTORY_PACE_TEXTURES=1`, else `None` and the pass as before, the
+        // default), none are made in the Floor band either
         // (`resource::picked_room`), but for a draw of the title's bake.
         let brake = crate::residency::texture_brake();
         let required = PASS_BUDGET.get().is_some_and(|(_, _, bake)| bake);
@@ -2833,7 +2837,7 @@ impl State {
         // One line, whether the pass's start or a re-ask finds the Floor band.
         let held_in_floor = || {
             once!(
-                "textures picked by index: none new in the Floor RAM band; they wait (VICTORY_PACE_TEXTURES=0: as before)"
+                "textures picked by index: none new in the Floor RAM band; they wait (VICTORY_PACE_TEXTURES=1 holds them; unset: as before)"
             );
         };
         if !card {

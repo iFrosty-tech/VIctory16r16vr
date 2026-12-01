@@ -40,6 +40,63 @@ unsafe impl Send for Held {}
 /// calls made of them.
 pub(crate) static STATS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// Host lists open now (made or reset, and not closed since), and of them
+/// those with nothing recorded since they were opened (diagnostics builds,
+/// for the memory line). Each host list's allocator keeps its first block
+/// of commands, about 1 MiB of the PC's memory shared with the card (part 2
+/// of the 16 GB plan, L22), and takes one open list at a time: lists that
+/// shared allocators would need one for each list open at once, and none
+/// for those with nothing recorded if lists were opened at their first
+/// call (L34). The two figures size that gain.
+#[cfg(feature = "diagnostics")]
+pub(crate) static OPEN: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Whether a list is open, and open with nothing recorded since, each
+/// counted once in [`OPEN`] while it holds, and given back when the list
+/// goes.
+#[cfg(feature = "diagnostics")]
+#[derive(Default)]
+struct OpenState {
+    open: AtomicBool,
+    empty: AtomicBool,
+}
+
+#[cfg(feature = "diagnostics")]
+impl OpenState {
+    fn opened(&self) {
+        if !self.open.swap(true, Relaxed) {
+            OPEN[0].fetch_add(1, Relaxed);
+        }
+        if !self.empty.swap(true, Relaxed) {
+            OPEN[1].fetch_add(1, Relaxed);
+        }
+    }
+
+    fn closed(&self) {
+        if self.empty.swap(false, Relaxed) {
+            OPEN[1].fetch_sub(1, Relaxed);
+        }
+        if self.open.swap(false, Relaxed) {
+            OPEN[0].fetch_sub(1, Relaxed);
+        }
+    }
+
+    /// A call: one load, and a swap at the first call since it was opened.
+    fn used(&self) {
+        if self.empty.load(Relaxed) && self.empty.swap(false, Relaxed) {
+            OPEN[1].fetch_sub(1, Relaxed);
+        }
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+impl Drop for OpenState {
+    fn drop(&mut self) {
+        self.closed();
+    }
+}
+
 pub(crate) struct Rec {
     list: ID3D12GraphicsCommandList,
     any: AtomicBool,
@@ -48,24 +105,64 @@ pub(crate) struct Rec {
     /// for the memory line).
     #[cfg(feature = "diagnostics")]
     calls: std::sync::atomic::AtomicU64,
+    #[cfg(feature = "diagnostics")]
+    open: OpenState,
 }
 
 impl Rec {
+    /// `list` is open, as `CreateCommandList` makes it.
     pub(crate) fn new(list: ID3D12GraphicsCommandList) -> Self {
-        Self {
+        let rec = Self {
             list,
             any: AtomicBool::new(false),
             held: Mutex::new(Held(Vec::new())),
             #[cfg(feature = "diagnostics")]
             calls: std::sync::atomic::AtomicU64::new(0),
-        }
+            #[cfg(feature = "diagnostics")]
+            open: OpenState::default(),
+        };
+        rec.opened();
+        rec
     }
 
     /// One more call on the list. One thread records a list at a time, so
     /// a plain load and store does, without a locked add on every call.
     fn called(&self) {
         #[cfg(feature = "diagnostics")]
-        self.calls.store(self.calls.load(Relaxed) + 1, Relaxed);
+        {
+            self.calls.store(self.calls.load(Relaxed) + 1, Relaxed);
+            self.open.used();
+        }
+    }
+
+    /// The list was opened, made or reset, with nothing recorded yet
+    /// ([`OPEN`], diagnostics builds).
+    pub(crate) fn opened(&self) {
+        #[cfg(feature = "diagnostics")]
+        self.open.opened();
+    }
+
+    /// The list was closed ([`OPEN`], diagnostics builds).
+    pub(crate) fn closed(&self) {
+        #[cfg(feature = "diagnostics")]
+        self.open.closed();
+    }
+
+    /// Closes a list let go while open (shared allocators), without what is
+    /// held: what it recorded never runs, and the barriers held may name
+    /// resources gone by now. Closed, it no longer keeps its allocator from
+    /// a reset or another list. A failure leaves it open; the device is
+    /// lost then.
+    pub(crate) fn close_unrun(&self) {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clear();
+        self.any.store(false, Relaxed);
+        // SAFETY: our list, recording.
+        let _ = unsafe { self.list.Close() };
+        self.closed();
     }
 
     /// The calls on the list since the last time this was asked (`Deref`
@@ -76,6 +173,12 @@ impl Rec {
         return self.calls.swap(0, Relaxed);
         #[cfg(not(feature = "diagnostics"))]
         0
+    }
+
+    /// Whether the list is open, and open with nothing recorded since (tests).
+    #[cfg(all(test, feature = "diagnostics"))]
+    pub(crate) fn open_state(&self) -> (bool, bool) {
+        (self.open.open.load(Relaxed), self.open.empty.load(Relaxed))
     }
 
     /// Records `barriers` now, or holds them for the next use of the list.

@@ -82,11 +82,16 @@ levels and exit marks of the sweep's band (`crates/victory-gpu/src/host.rs`,
 Moves up are immediate; any move down waits 200 ms in the band. The heap
 pass and the sweep count Floor as High, their own rules stay, and a set
 `VICTORY_HEAP_PASS_MB` still wins; the heap pass's line names Floor
-`high`. In Floor, though, the heap pass makes no new copies (a budget of 0,
-`budget_mb=0` on its line): slots whose copy is not there stay null and the
-next pass looks at them first; `VICTORY_PACE_HEAP_PASS=0` keeps the High
-budget there. Until the thread's first sample, they
-sample on their own. Each change logs a `memory, pace:` line (below), in
+`high`, with High's budget. With `VICTORY_PACE_HEAP_PASS=1` (T17.6), in Floor
+the heap pass makes no new copies (a budget of 0, `budget_mb=0` on its line):
+slots whose copy is not there stay null and the next pass looks at them first.
+It is off by default, since on a 16 GB PC the band stays in Floor all through
+play, so those slots stayed null all through play: with it and the brake on
+textures picked by index (below), the room around the player was drawn black
+for the whole of a 45-minute run (part 2 of the 16 GB plan, run 33), and with
+both off it was drawn, at 104 ms a frame against 111, for 0.9 GB more of the
+PC's memory shared with the card (runs 35 and 36). Until the thread's first
+sample, the heap pass and the sweep sample on their own. Each change logs a `memory, pace:` line (below), in
 every build. `VICTORY_PACE=0` starts no thread: each samples on its own, as
 on a larger PC, and every brake that reads this band is off.
 
@@ -112,8 +117,8 @@ The 250 ms limit is for the relay's second stage (the default) only: with
 a submission at the most still waits for everything in the air, with no
 limit. Unset (or `0`), 256 and the wait with no limit, as on a larger PC.
 
-A brake on textures picked by index reads the band
-(`crates/victory-gpu/src/residency.rs`, `prefetch_limit_for`;
+With `VICTORY_PACE_TEXTURES=1` (T17.5), a brake on textures picked by index
+reads the band (`crates/victory-gpu/src/residency.rs`, `prefetch_limit_for`;
 `crates/victory-gpu/src/resource.rs`, `picked_room`). The pass that stages
 them stages at most 32 MiB a frame in High and none in Floor; in Calm and
 Watch its budget is as before. In Floor it also makes no new host copy of
@@ -125,8 +130,9 @@ pass's start and again at each 32 MiB the pass stages, for both the refusal
 and the budget: a pass that began in Calm or Watch takes the High or Floor
 budget as soon as the band rises, and a budget is never raised within a pass.
 The `textures picked by index: none new in the Floor RAM band` line says,
-once, that it held some. `VICTORY_PACE_TEXTURES=0` turns this brake off
-alone.
+once, that it held some. Unset (or `0`) it is off, as the heap pass's above
+and for the same reason: the pass stages textures picked by index as before
+T17.5, in every band.
 
 DirectStorage starts requests by this band
 (`crates/victory-hle/src/modules/dstorage.rs`, `admits`). In Calm and Watch,
@@ -303,7 +309,25 @@ about 10 s later; with 16, some 90–210, and the runs went on.
 `VICTORY_BURY_LAG=64` keeps the larger PC's lag. The lag guards against
 device losses (reads of memory given back while work in flight still names
 it), so a device loss on such a PC is worth a run with it. The spare scratch
-stays 1 GiB, as it guards against them too. Outside a run, `victory warm` starts at most 4 processes at once
+stays 1 GiB, as it guards against them too.
+The preludes of one submission (the lists that move textures to the states
+a host list starts with, and upload what it samples) are recorded on one
+command allocator, not each on its host list's own
+(`crates/victory-gpu/src/host.rs`, `shared_preludes`, `PreludeAllocator`).
+An allocator keeps the first block of commands it was given, about 1 MiB of
+the PC's memory shared with the card, for as long as it lives; a prelude on
+an allocator that has one takes 64 KB (part 2 of the plan, L22 and L24).
+94 % of the host lists made had a prelude (run 31: 8,610 for 9,200), and
+1,050–1,130 host lists were alive in play, so up to about 1 GB of that
+memory's budget of 7.5 GB went to the preludes' allocators. With
+`VICTORY_SHARED_PRELUDES` on, `VICTORY_LAZY_PRELUDE=0` does not make preludes
+with their lists: they are made at the first submission that needs one. The submission's
+allocator is taken from those whose submission has finished (at most 64 are
+kept), or made, and goes back to them once this submission has finished too,
+after the bury lag, as anything a submission lets go.
+`VICTORY_SHARED_PRELUDES=0` gives each prelude its own allocator again;
+`VICTORY_SHARED_PRELUDES=1` shares them on a larger PC too.
+Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number
 (`apps/victory/src/warm.rs`).
 `VICTORY_RESIDENCY_LIMITED=0` keeps the budgets of a larger PC: use it for the
@@ -333,6 +357,24 @@ relying on it.
   frames and more slots read as zeros meanwhile; `0` on a smaller PC makes
   them all at once, as before. The `heap pass: slots deferred over the copy
   budget` line says when slots wait.
+- `VICTORY_SHARED_ALLOCATORS=1`: host lists record on command allocators
+  they share in turn, not each on its own (`crates/victory-gpu/src/host.rs`,
+  `shared_allocators`, `SharedAllocators`); off by default, on any PC,
+  until an A/B run shows it holds. Each host list's own allocator keeps
+  its first block of commands, about 1 MiB of the PC's memory shared with
+  the card, and some 1,100 host lists are alive in play, while only the
+  80–170 idle in the pool and 0–8 recording are open (part 2 of the plan,
+  L22 and L36). With it, a list takes an allocator when it opens (made, or
+  reset to record again) and gives it back to the next list when it
+  closes; at most one list is open on an allocator, and one takes at most
+  16 lists before it is reset. An allocator is reset only once every list
+  recorded on it was reset or dropped, each after its last submission
+  finished; at most 16 are kept free. Idle lists in the pool wait closed,
+  holding none, and open when taken. 512 lists of 1,600 calls each, closed
+  and alive, took 512 MB of that memory on their own allocators and 63 MB
+  on shared ones (`host_lists_on_shared_allocators_take_less_shared_memory`,
+  an ignored test). The `memory, host lists:` line then ends with the
+  shared allocators (see below).
 
 ## Running
 
@@ -378,13 +420,13 @@ the highest value seen for the process figures.
 | `memory map (` | Committed bytes by kind and how much of each is in physical memory. |
 | `memory map, other private allocations by size` | The rest, grouped by allocation size: the sizes name their owners. |
 | `memory, what holds it: ` | Host lists, their scratch chunks and upload buffers, windows of title memory, our own allocations. |
-| `memory, host lists: ` | Host lists by where they are, the calls they record, and those the sweep destroyed (see below). |
+| `memory, host lists: ` | Host lists by where they are, the calls they record, those the sweep destroyed, and those open now with, of them, those with nothing recorded since they were opened: they size what host lists sharing allocators would give back (see below). With `VICTORY_SHARED_ALLOCATORS=1`, then the allocators they share: alive, open, filling, full and free. |
 | `memory, window holders: ` | What keeps windows of title memory from the sweep that lets idle ones go. Clones of a window: the heap buffer pass, buried lists (settled flights not given back yet), lists of flights still in the line, the card's plans and steps, and elsewhere (lists being recorded or queued). References to its buffer: slots of the title's heap, our dynamic slots, lists in the line, other references (retired, per-thread views). Then a recent ask. A window may have several holders. "Free to go" is what the next sweep may let go (none with `VICTORY_SWEEP=0`); "held by the heap pass and the title's slots alone" is what nothing else holds. "Left out" names what was busy and not counted. A list lets its refreshes of windows go when it lands, so buried lists hold windows only through what their shaders write, their root views and their copies done on the card. |
 | `memory by category` | The summary by category (approximate and overlapping, not a sum). |
-| `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did; the process band's Floor shows as `high`, with `budget_mb=0`: no new copies in Floor, unless `VICTORY_PACE_HEAP_PASS=0`, which keeps High's budget). Such lines for many seconds in a row mean slots read as zeros that long. |
+| `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did; the process band's Floor shows as `high`, with High's budget; with `VICTORY_PACE_HEAP_PASS=1`, with `budget_mb=0`: no new copies in Floor). Such lines for many seconds in a row mean slots read as zeros that long. |
 | `memory, pace: the process RAM band changed` | In every build, where little RAM limits the budgets and not with `VICTORY_PACE=0`: once at the first sample (`from=unsampled`), then at each change of the process RAM band. The bands (`from`, `to`: `calm`, `watch`, `high` or `floor`), then free RAM (`free_mb`), commit headroom (`headroom_mb`), the working set (`working_mb`), private bytes (`private_mb`), the free RAM the trend projects 1 s ahead (`projected_mb`; free RAM when it does not fall) and, once the device is made, the PC's memory shared with the card in use (`shared_mb`: the in-use figure of the non-local group, as the `video memory as the system counts it` lines give it, asked at the change only). |
 | `memory, pace: a submission stopped waiting for fewer lists in the air after 250 ms` | In every build, where little RAM limits the budgets, in the process band's High or Floor, with the relay's second stage (only with `VICTORY_PACE_SUBMIT=1`; not with `VICTORY_PACE=0` or a set `VICTORY_LATE_WAIT_LISTS`): at most once a second, when a submission sent ahead stopped waiting for fewer lists in the air after 250 ms and went on (`crates/victory-gpu/src/host.rs`, `late_wait_for`). The lists in the air then (`lists`), the count it waited to go under (`most`: 64 in High, 16 in Floor) and the band (`band`). Lines every second mean the title's submissions wait up to 250 ms each, and lists pile up toward 256, where the wait has no limit again. |
-| `textures picked by index: none new in the Floor RAM band` | Once, the first time the brake on textures picked by index (`VICTORY_PACE_TEXTURES`) holds their new host copies back in the Floor band of the process RAM band, while the card has room. They wait and show their texture later. |
+| `textures picked by index: none new in the Floor RAM band` | Once, the first time the brake on textures picked by index (only with `VICTORY_PACE_TEXTURES=1`) holds their new host copies back in the Floor band of the process RAM band, while the card has room. They wait and show their texture later. |
 | `memory, pace: the floor band stalls` | Once, in every build, the first time a recording thread waits before a draw in the Floor band (only with `VICTORY_PACE_FLOOR=1`, above), with how long it waited (`slept_ms`). No line: no draw waited. |
 | `GPU heartbeat on` | Once, when the device is made: every 100 ms a thread of ours sends a 4-byte copy and then a fence signal on a copy queue of its own, and times how long the fence takes to complete (`crates/victory-gpu/src/host/heartbeat.rs`). A heartbeat that waits is waited for, never skipped, so a stall is one long heartbeat. If its copy could not be made, the line is a warning and each heartbeat is an empty signal, which does not show a busy copy engine. |
 | `GPU heartbeat slow: ` | A heartbeat that waited 500 ms or more: one line as it passes 500 ms (`had not completed`), and one when it completes (`completed`, its full length). Each has the working set, private bytes, free RAM and commit headroom, and the card's and the shared memory in use against their budgets, at that moment. On this PC the copy takes 0.2 to 0.5 ms while the card has other work, 1.3 to 1.7 ms when it has none, and 8 to 15 ms with two other copy queues keeping the copy engine busy. So the line says the copy engine, or the system's memory manager feeding it, made a 4-byte copy wait that long: the first line's time minus the wait it gives is when the stall began, and the second says how long it lasted. |
@@ -407,9 +449,11 @@ memory (4 MiB, write-back).
 
 ### Host lists
 
-Each host list is a D3D12 command list with its own allocator. An allocator
-keeps the memory of its largest recording through its resets, and D3D12 does
-not say how big an allocator is. The `memory, host lists:` line shows:
+Each host list is a D3D12 command list with its own allocator (with
+`VICTORY_SHARED_ALLOCATORS=1`, allocators the host lists share in turn). An
+allocator keeps the memory of its largest recording through its resets, and
+D3D12 does not say how big an allocator is. The `memory, host lists:` line
+shows:
 
 - **Where the lists are**, and the counts add up to the lists alive:
   - *idle in the pool*: kept for reuse, at most 512 lists or 256 MiB of
@@ -433,6 +477,24 @@ not say how big an allocator is. The `memory, host lists:` line shows:
   PC: the lists, the sum of their largest recordings (what their allocators
   kept), and the scratch they kept. All zero on a larger PC and with
   `VICTORY_SWEEP=0`.
+- **Open now**: the lists made or reset and not closed since (idle lists in
+  the pool are kept open, except with `VICTORY_SHARED_ALLOCATORS=1`), and of
+  them those with nothing recorded since
+  they were opened (no call on the list yet; `crates/victory-gpu/src/host/rec.rs`,
+  `OPEN`). Without that switch each host list has an allocator of its own, which keeps its
+  first block of commands, about 1 MiB of the PC's memory shared with the
+  card, for as long as it lives. An allocator takes one open list at a
+  time, so lists that shared allocators would need one for each list open
+  at once, and none for those with nothing recorded if lists were opened at
+  their first call: the two figures size what sharing them would give back
+  (part 2 of the plan, L22 and L34).
+- **Allocators the host lists share**, only with
+  `VICTORY_SHARED_ALLOCATORS=1` (above): those alive, and of them those
+  with a list open, those filling (no list open, fewer than 16 lists since
+  their reset: they take the next list), those full (16 lists since their
+  reset: they wait for every list recorded on them to be reset or dropped)
+  and those free (reset when taken). Many full ones mean lists kept long
+  pin the allocators they were recorded on.
 
 ## Comparing two runs
 

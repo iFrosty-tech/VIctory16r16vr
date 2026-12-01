@@ -115,7 +115,8 @@ pub use host::on_failure;
 /// The process RAM band for a brake of T17 in another crate (DirectStorage's
 /// admission): `pace_brake("VICTORY_PACE_…")` gives `Some` only where little
 /// RAM limits the budgets, with `VICTORY_PACE` not `0` and the brake's own
-/// switch on (not `0`; for the two that make the title's threads wait, `1`),
+/// switch on (not `0`; for the two that make the title's threads wait and
+/// the two that hold content back in Floor, `1`),
 /// once the band was sampled; with `None` the caller keeps its
 /// path from before. Past its first call, which reads the switches and starts
 /// the sampling thread, it reads atomics only and takes no lock.

@@ -1455,9 +1455,16 @@ mod tests {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
-/// A host command list and its allocator, always used together.
+/// A host command list and its allocator, always used together, or the
+/// allocators it shares with other host lists in turn
+/// ([`shared_allocators`]).
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Its own allocator; none where host lists share allocators.
+    allocator: Option<ID3D12CommandAllocator>,
+    /// Where host lists share allocators: the one its recording is on,
+    /// kept until the list is reset to record again or dropped
+    /// ([`SharedAllocators`]); none while it is cleared and closed.
+    shared: Mutex<Option<SharedRecording>>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
@@ -1477,7 +1484,7 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    prelude: OnceLock<Option<ListPrelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1516,8 +1523,665 @@ pub(crate) struct HostList {
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
 }
 
+impl Drop for HostList {
+    /// With shared allocators its recording goes with it. A host list is
+    /// dropped once its last submission has finished, as for a reset, or
+    /// never sent: what it had of its own allocator went with it there.
+    fn drop(&mut self) {
+        self.let_go_recording();
+    }
+}
+
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// A host list's prelude: an allocator of its own (none where the
+/// submission's allocator records it, [`shared_preludes`]) and a closed list.
+type ListPrelude = (Option<ID3D12CommandAllocator>, ID3D12GraphicsCommandList);
+
+/// Whether the preludes of one submission are recorded on one allocator
+/// ([`PreludeAllocator`]) rather than each on its host list's own.
+/// [`shared_preludes_for`] by `VICTORY_SHARED_PRELUDES` and whether little
+/// RAM limits the budgets.
+fn shared_preludes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        shared_preludes_for(
+            std::env::var_os("VICTORY_SHARED_PRELUDES").as_deref(),
+            crate::residency::limited_host_ram(),
+        )
+    })
+}
+
+/// Where little RAM limits the budgets (`limited`), on unless the switch
+/// (`asked`) is `0`; elsewhere off unless it is `1`. An allocator keeps the
+/// first block of commands a list was opened on it with, about 1 MiB of the
+/// PC's memory shared with the card, for as long as it lives (a prelude on
+/// an allocator that has one, 64 KB; part 2 of the 16 GB plan, L22 and L24),
+/// and every host list's prelude had an allocator of its own. On a 16 GB PC
+/// 94 % of the host lists made had a prelude (run 31: 8,610 for 9,200), and
+/// 1,050–1,130 host lists were alive in play, so up to about 1 GB of a
+/// 7.5 GB budget. A submission's preludes are recorded one after another on
+/// its submitting thread, so one allocator takes them all.
+fn shared_preludes_for(asked: Option<&std::ffi::OsStr>, limited: bool) -> bool {
+    match asked.and_then(|v| v.to_str()) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => limited,
+    }
+}
+
+/// The most allocators of preludes kept free between submissions
+/// ([`PreludeAllocator`]); more are let go.
+const PRELUDE_ALLOCATORS_KEPT: usize = 64;
+
+/// Allocators of preludes whose last submission has finished, ready to be
+/// reset and recorded on again.
+static FREE_PRELUDE_ALLOCATORS: Mutex<Vec<ID3D12CommandAllocator>> = Mutex::new(Vec::new());
+
+/// The allocator one submission records its lists' preludes on, where
+/// [`shared_preludes`]: taken at its first prelude ([`HostList::prelude`]),
+/// free or new, and let go when the submission's lists are in
+/// ([`PreludeAllocator::let_go`]).
+#[derive(Default)]
+pub(crate) struct PreludeAllocator(Option<ID3D12CommandAllocator>);
+
+impl PreludeAllocator {
+    /// The submission's allocator: the first call takes a free one and
+    /// resets it, or makes one.
+    fn get(&mut self, host: &Host) -> windows::core::Result<&ID3D12CommandAllocator> {
+        if self.0.is_none() {
+            let free = FREE_PRELUDE_ALLOCATORS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
+            // SAFETY: a free allocator is back among the free ones only once
+            // every submission that recorded on it has finished
+            // ([`FreedPreludeAllocator`]); a new one is plain creation.
+            let allocator = unsafe {
+                match free {
+                    Some(allocator) => {
+                        allocator.Reset()?;
+                        allocator
+                    }
+                    None => host
+                        .device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?,
+                }
+            };
+            self.0 = Some(allocator);
+        }
+        Ok(self.0.as_ref().expect("set above"))
+    }
+
+    /// Once the submission's lists are in: the allocator goes back among the
+    /// free ones after every submission running now has finished, as anything
+    /// [`retire`]d (the bury lag included). The submission has its number
+    /// already, so it counts among those.
+    fn let_go(self) {
+        if let Some(allocator) = self.0 {
+            retire(FreedPreludeAllocator(allocator));
+        }
+    }
+}
+
+/// A [`PreludeAllocator`]'s allocator on its way back: dropped by [`bury`]
+/// once its submission has finished, it goes among the free ones (up to
+/// [`PRELUDE_ALLOCATORS_KEPT`]).
+struct FreedPreludeAllocator(ID3D12CommandAllocator);
+
+impl Drop for FreedPreludeAllocator {
+    fn drop(&mut self) {
+        let mut free = FREE_PRELUDE_ALLOCATORS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if free.len() < PRELUDE_ALLOCATORS_KEPT {
+            free.push(self.0.clone());
+        }
+    }
+}
+
+/// Whether host lists record on allocators they share in turn
+/// ([`SharedAllocators`]) rather than each on its own:
+/// [`shared_allocators_for`] by `VICTORY_SHARED_ALLOCATORS`, read once.
+fn shared_allocators() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        shared_allocators_for(std::env::var_os("VICTORY_SHARED_ALLOCATORS").as_deref())
+    })
+}
+
+/// On only at `1`, on any PC, until an A/B run shows it holds (part 2 of
+/// the 16 GB plan, T20.3). Each host list has an allocator of its own,
+/// which keeps the first block of commands it was given, about 1 MiB of
+/// the PC's memory shared with the card, for as long as it lives (L22):
+/// 1,100–1,140 host lists were alive in play, about 1.1 GB of a 7.5 GB
+/// budget, while only the 80–170 idle in the pool and 0–8 recording were
+/// open (run 40, L36). An allocator takes one open list at a time, so
+/// lists that take allocators in turn, with idle ones kept closed, need
+/// far fewer of them.
+fn shared_allocators_for(asked: Option<&std::ffi::OsStr>) -> bool {
+    asked.is_some_and(|v| v == "1")
+}
+
+/// The most lists opened on a shared allocator between two of its resets:
+/// then it takes no more until every list recorded on it is let go. An
+/// allocator keeps what all its lists recorded until it is reset, so one
+/// list kept long pins that much; a larger number makes fewer allocators,
+/// each with a first block of about 1 MiB.
+const SHARED_ROTATION: u32 = 16;
+
+/// The most shared allocators kept free ([`SharedAllocators`]); more are
+/// let go. Each keeps what its lists recorded between two resets.
+const SHARED_KEPT: usize = 16;
+
+/// The bookkeeping of the allocators host lists share
+/// ([`shared_allocators`]), by slot, apart from the device (tests use
+/// numbers for allocators). An allocator is
+/// - open: a list records on it, never more than one (as D3D12 asks);
+/// - filling: no list open, fewer than [`SHARED_ROTATION`] opened since its
+///   reset, recordings kept: it takes the next list as it is;
+/// - full: no list open, [`SHARED_ROTATION`] opened since its reset: it
+///   takes none until its recordings are let go;
+/// - free: no list open and no recording kept: it is reset when taken.
+///
+/// A closed recording is kept until its host list is reset to record again,
+/// cleared to wait in the pool, or dropped, each only after the list's last
+/// submission has finished ([`HostList::reset`]), so an allocator is reset only once no list
+/// recorded on it may still run.
+struct SharedAllocators<T> {
+    slots: Vec<Option<SharedSlot<T>>>,
+    /// Slots filling, the one closed last at the end (taken first).
+    filling: Vec<usize>,
+    /// Slots free, the one freed last at the end (taken first).
+    free: Vec<usize>,
+}
+
+struct SharedSlot<T> {
+    allocator: T,
+    /// A list is open on it.
+    open: bool,
+    /// Lists opened on it since its last reset.
+    opened: u32,
+    /// Closed recordings on it not let go yet.
+    kept: u32,
+}
+
+/// What [`SharedAllocators::take`] gives a list to open on, marked open.
+#[derive(Debug, PartialEq)]
+enum SharedTake<T> {
+    /// A filling allocator and its slot: the list opens on it as it is.
+    Filling(usize, T),
+    /// A free allocator and its slot: reset first, by the taker alone.
+    Free(usize, T),
+    /// None to take: the taker makes one and [`SharedAllocators::add`]s it.
+    New,
+}
+
+impl<T: Clone> SharedAllocators<T> {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            filling: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    fn slot(&mut self, slot: usize) -> Option<&mut SharedSlot<T>> {
+        let found = self.slots.get_mut(slot).and_then(Option::as_mut);
+        debug_assert!(
+            found.is_some(),
+            "shared allocator slot {slot} is not in use"
+        );
+        found
+    }
+
+    /// An allocator for a list about to be opened: filling, or free, or none.
+    fn take(&mut self) -> SharedTake<T> {
+        if let Some(slot) = self.filling.pop()
+            && let Some(s) = self.slot(slot)
+        {
+            s.open = true;
+            s.opened += 1;
+            return SharedTake::Filling(slot, s.allocator.clone());
+        }
+        if let Some(slot) = self.free.pop()
+            && let Some(s) = self.slot(slot)
+        {
+            s.open = true;
+            s.opened = 1;
+            return SharedTake::Free(slot, s.allocator.clone());
+        }
+        SharedTake::New
+    }
+
+    /// A new allocator with a list about to be opened on it: its slot.
+    fn add(&mut self, allocator: T) -> usize {
+        let slot = Some(SharedSlot {
+            allocator,
+            open: true,
+            opened: 1,
+            kept: 0,
+        });
+        match self.slots.iter().position(Option::is_none) {
+            Some(i) => {
+                self.slots[i] = slot;
+                i
+            }
+            None => {
+                self.slots.push(slot);
+                self.slots.len() - 1
+            }
+        }
+    }
+
+    /// The list open on `slot` was closed: its recording is kept, and the
+    /// allocator takes the next list unless it is full.
+    fn closed(&mut self, slot: usize) {
+        let Some(s) = self.slot(slot) else { return };
+        debug_assert!(s.open, "a shared allocator closed with no list open on it");
+        s.open = false;
+        s.kept += 1;
+        if s.opened < SHARED_ROTATION {
+            self.filling.push(slot);
+        }
+    }
+
+    /// A list on `slot` let go of its recording: a closed one (`open`
+    /// false) when the host list is reset to record again or dropped, an
+    /// open one when it is dropped or reset while open (what it recorded
+    /// never runs). With no list open on it and no recording kept the
+    /// allocator is free, or given back to be dropped outside the lock if
+    /// [`SHARED_KEPT`] are free already.
+    fn let_go(&mut self, slot: usize, open: bool) -> Option<T> {
+        let s = self.slot(slot)?;
+        if open {
+            debug_assert!(
+                s.open,
+                "an open list let go of a shared allocator with none open"
+            );
+            s.open = false;
+        } else {
+            debug_assert!(
+                s.kept > 0,
+                "a recording let go of a shared allocator that kept none"
+            );
+            s.kept = s.kept.saturating_sub(1);
+        }
+        if s.open {
+            return None;
+        }
+        if s.kept > 0 {
+            if open && s.opened < SHARED_ROTATION {
+                self.filling.push(slot);
+            }
+            return None;
+        }
+        self.filling.retain(|&f| f != slot);
+        if self.free.len() < SHARED_KEPT {
+            self.free.push(slot);
+            return None;
+        }
+        self.slots[slot].take().map(|s| s.allocator)
+    }
+
+    /// Alive, open, filling, full, free.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn counts(&self) -> [u64; 5] {
+        let alive = self.slots.iter().flatten().count() as u64;
+        let open = self.slots.iter().flatten().filter(|s| s.open).count() as u64;
+        let (filling, free) = (self.filling.len() as u64, self.free.len() as u64);
+        [alive, open, filling, alive - open - filling - free, free]
+    }
+}
+
+/// The allocators host lists share ([`shared_allocators`]). A leaf lock:
+/// nothing else is locked under it, and allocators are reset, made and
+/// dropped outside it.
+static SHARED: Mutex<SharedAllocators<ID3D12CommandAllocator>> =
+    Mutex::new(SharedAllocators::new());
+
+fn shared_pool() -> std::sync::MutexGuard<'static, SharedAllocators<ID3D12CommandAllocator>> {
+    SHARED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A host list's recording on a shared allocator: the allocator's slot
+/// ([`SharedAllocators`], which keeps the allocator while a recording names
+/// it), and whether the list is open on it.
+struct SharedRecording {
+    slot: usize,
+    open: bool,
+}
+
+/// A shared allocator for a list about to be opened on it, marked open,
+/// and its slot: one filling, or a free one reset here, or a new one made
+/// on `host`'s device.
+fn take_shared_allocator(
+    host: Option<&Host>,
+) -> windows::core::Result<(usize, ID3D12CommandAllocator)> {
+    let taken = shared_pool().take();
+    match taken {
+        SharedTake::Filling(slot, allocator) => Ok((slot, allocator)),
+        SharedTake::Free(slot, allocator) => {
+            // SAFETY: no list is open on it and every recording on it was
+            // let go, each after its list's last submission had finished
+            // ([`HostList::reset`]); marked open, it is in no set another
+            // thread takes from, so nobody opens a list on it meanwhile.
+            match unsafe { allocator.Reset() } {
+                Ok(()) => Ok((slot, allocator)),
+                Err(e) => {
+                    let_go_shared(slot, true);
+                    Err(e)
+                }
+            }
+        }
+        SharedTake::New => {
+            let host = host.ok_or_else(|| {
+                windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
+            })?;
+            // SAFETY: plain object creation.
+            let allocator: ID3D12CommandAllocator = unsafe {
+                host.device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?
+            };
+            let slot = shared_pool().add(allocator.clone());
+            Ok((slot, allocator))
+        }
+    }
+}
+
+/// [`SharedAllocators::let_go`]; an allocator given back goes outside the
+/// lock.
+fn let_go_shared(slot: usize, open: bool) {
+    let gone = shared_pool().let_go(slot, open);
+    drop(gone);
+}
+
+/// The shared allocators alive, open, filling, full and free, with
+/// `VICTORY_SHARED_ALLOCATORS=1` (the memory line).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn shared_allocator_counts() -> Option<[u64; 5]> {
+    shared_allocators().then(|| shared_pool().counts())
+}
+
+#[cfg(test)]
+mod shared_allocators_tests {
+    use super::{
+        SHARED_KEPT, SHARED_ROTATION, SharedAllocators, SharedTake, shared_allocators_for,
+    };
+    use std::ffi::OsStr;
+
+    /// `VICTORY_SHARED_ALLOCATORS` turns sharing on only at `1`, on any PC.
+    #[test]
+    fn host_lists_share_allocators_only_when_set_to_1() {
+        assert!(shared_allocators_for(Some(OsStr::new("1"))));
+        assert!(!shared_allocators_for(Some(OsStr::new("2"))));
+        assert!(!shared_allocators_for(Some(OsStr::new(""))));
+    }
+
+    /// Unset or `0`, each host list keeps an allocator of its own, as
+    /// before.
+    #[test]
+    fn without_the_switch_each_host_list_keeps_its_own_allocator() {
+        assert!(!shared_allocators_for(None));
+        assert!(!shared_allocators_for(Some(OsStr::new("0"))));
+    }
+
+    /// One list open on an allocator at a time: a list opened meanwhile
+    /// takes another, and the first allocator takes the next list once its
+    /// list is closed. Counts: alive, open, filling, full, free.
+    #[test]
+    fn a_shared_allocator_takes_one_open_list_at_a_time() {
+        let mut pool = SharedAllocators::new();
+        assert_eq!(pool.take(), SharedTake::New);
+        let a = pool.add("a");
+        assert_eq!(pool.take(), SharedTake::New, "a list is open on the first");
+        let b = pool.add("b");
+        assert_ne!(a, b);
+        assert_eq!(pool.counts(), [2, 2, 0, 0, 0]);
+        pool.closed(a);
+        assert_eq!(pool.counts(), [2, 1, 1, 0, 0]);
+        assert_eq!(pool.take(), SharedTake::Filling(a, "a"));
+        assert_eq!(pool.take(), SharedTake::New, "both are open");
+        assert_eq!(pool.counts(), [2, 2, 0, 0, 0]);
+    }
+
+    /// An allocator is free (reset when taken) only once no list is open
+    /// on it and every recording on it was let go.
+    #[test]
+    fn a_shared_allocator_is_free_only_once_every_recording_on_it_is_let_go() {
+        let mut pool = SharedAllocators::new();
+        let a = pool.add("a");
+        pool.closed(a);
+        assert_eq!(pool.take(), SharedTake::Filling(a, "a"));
+        // The first list lets go of its recording while the second records.
+        assert_eq!(pool.let_go(a, false), None);
+        assert_eq!(pool.counts(), [1, 1, 0, 0, 0]);
+        pool.closed(a);
+        assert_eq!(pool.counts(), [1, 0, 1, 0, 0]);
+        assert_eq!(pool.let_go(a, false), None);
+        assert_eq!(pool.counts(), [1, 0, 0, 0, 1]);
+        assert_eq!(pool.take(), SharedTake::Free(a, "a"));
+        assert_eq!(pool.counts(), [1, 1, 0, 0, 0]);
+    }
+
+    /// After [`SHARED_ROTATION`] lists an allocator takes no more until
+    /// every recording on it is let go; then it is free, and fills again
+    /// from its reset.
+    #[test]
+    fn a_full_shared_allocator_takes_no_list_until_it_is_free() {
+        let mut pool = SharedAllocators::new();
+        let a = pool.add("a");
+        pool.closed(a);
+        for _ in 1..SHARED_ROTATION {
+            assert_eq!(pool.take(), SharedTake::Filling(a, "a"));
+            pool.closed(a);
+        }
+        assert_eq!(pool.counts(), [1, 0, 0, 1, 0]);
+        assert_eq!(pool.take(), SharedTake::New, "full");
+        for _ in 1..SHARED_ROTATION {
+            assert_eq!(pool.let_go(a, false), None);
+        }
+        assert_eq!(pool.counts(), [1, 0, 0, 1, 0], "one recording kept");
+        assert_eq!(pool.let_go(a, false), None);
+        assert_eq!(pool.counts(), [1, 0, 0, 0, 1]);
+        assert_eq!(pool.take(), SharedTake::Free(a, "a"));
+        pool.closed(a);
+        assert_eq!(
+            pool.take(),
+            SharedTake::Filling(a, "a"),
+            "counted from its reset"
+        );
+    }
+
+    /// A list let go while open (dropped, or reset while open: what it
+    /// recorded never runs) gives its allocator back: free without other
+    /// recordings on it, filling with some.
+    #[test]
+    fn a_list_let_go_while_open_gives_its_allocator_back() {
+        let mut pool = SharedAllocators::new();
+        let a = pool.add("a");
+        assert_eq!(pool.let_go(a, true), None);
+        assert_eq!(pool.counts(), [1, 0, 0, 0, 1]);
+        assert_eq!(pool.take(), SharedTake::Free(a, "a"));
+        pool.closed(a);
+        assert_eq!(pool.take(), SharedTake::Filling(a, "a"));
+        assert_eq!(pool.let_go(a, true), None);
+        assert_eq!(pool.counts(), [1, 0, 1, 0, 0]);
+        assert_eq!(pool.take(), SharedTake::Filling(a, "a"));
+    }
+
+    /// At most [`SHARED_KEPT`] allocators are kept free: one more is given
+    /// back to be dropped, and its slot is used again.
+    #[test]
+    fn free_shared_allocators_are_kept_up_to_a_limit() {
+        let mut pool = SharedAllocators::new();
+        let slots: Vec<usize> = (0..=SHARED_KEPT)
+            .map(|i| {
+                assert_eq!(pool.take(), SharedTake::New);
+                pool.add(i)
+            })
+            .collect();
+        for &slot in &slots {
+            pool.closed(slot);
+        }
+        for &slot in &slots[..SHARED_KEPT] {
+            assert_eq!(pool.let_go(slot, false), None);
+        }
+        assert_eq!(pool.let_go(slots[SHARED_KEPT], false), Some(SHARED_KEPT));
+        let kept = SHARED_KEPT as u64;
+        assert_eq!(pool.counts(), [kept, 0, 0, 0, kept]);
+        assert_eq!(pool.add(99), slots[SHARED_KEPT]);
+    }
+
+    /// A UAV barrier on no resource, recorded on `list`.
+    fn record(list: &super::HostList) {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        };
+        let barriers = [D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }];
+        // SAFETY: an open list, a UAV barrier on no resource.
+        unsafe { list.list.ResourceBarrier(&barriers) };
+    }
+
+    /// With sharing passed in, not read from the process's environment:
+    /// host lists take turns on allocators, one open on each at a time; the
+    /// allocator a closed list was recorded on takes the next list; a list
+    /// cleared as in the pool holds none until it is opened again; lists
+    /// recorded one after another on one allocator run; a list dropped
+    /// while open lets its allocator go. Run once with
+    /// `VICTORY_D3D12_DEBUG=1`, the debug layer said nothing (T20.3).
+    #[test]
+    fn host_lists_on_shared_allocators_take_turns_and_run() {
+        let Some(host) = super::host() else { return };
+        let a = host.make_list_on(true).unwrap();
+        let b = host.make_list_on(true).unwrap();
+        let (on_a, on_b) = (a.shared_slot(), b.shared_slot());
+        assert!(a.shares() && b.shares());
+        assert!(on_a.is_some_and(|(_, open)| open), "{on_a:?}");
+        assert!(on_b.is_some_and(|(_, open)| open), "{on_b:?}");
+        let slot = on_a.unwrap().0;
+        assert_ne!(
+            Some(slot),
+            on_b.map(|s| s.0),
+            "one open list on an allocator"
+        );
+        record(&a);
+        a.close();
+        assert_eq!(
+            a.shared_slot(),
+            Some((slot, false)),
+            "the closed recording is kept"
+        );
+        let c = host.make_list_on(true).unwrap();
+        assert_eq!(
+            c.shared_slot(),
+            Some((slot, true)),
+            "the next list, on the same allocator"
+        );
+        record(&b);
+        record(&c);
+        c.close();
+        b.close();
+        host.execute(&[&a, &b, &c]);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        // Cleared as in the pool: no recording kept, not open.
+        a.clear();
+        assert_eq!(a.shared_slot(), None);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(a.list.open_state(), (false, false), "cleared");
+        a.open();
+        assert!(a.shared_slot().is_some_and(|(_, open)| open));
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(a.list.open_state(), (true, true), "opened");
+        record(&a);
+        a.close();
+        // A reset lets go and opens again in one.
+        b.reset();
+        assert!(b.shared_slot().is_some_and(|(_, open)| open));
+        record(&b);
+        b.close();
+        c.reset();
+        c.close();
+        host.execute(&[&a, &b, &c]);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        let d = host.make_list_on(true).unwrap();
+        record(&d);
+        drop(d);
+        drop((a, b, c));
+        // Every recording let go: the next list's allocator is free, reset
+        // when taken, and what is recorded on it runs.
+        let e = host.make_list_on(true).unwrap();
+        record(&e);
+        e.close();
+        host.execute(&[&e]);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// Without sharing a host list keeps an allocator of its own and holds
+    /// no shared one, through its close and reset, as before.
+    #[test]
+    fn a_host_list_without_sharing_keeps_its_own_allocator() {
+        let Some(host) = super::host() else { return };
+        let list = host.make_list_on(false).unwrap();
+        assert!(!list.shares());
+        assert_eq!(list.shared_slot(), None);
+        record(&list);
+        list.close();
+        list.reset();
+        assert!(!list.shares());
+        assert_eq!(list.shared_slot(), None);
+    }
+
+    /// What host lists cost in the PC's memory shared with the card, each
+    /// on an allocator of its own and on shared ones: 512 made, each with
+    /// 1,600 calls recorded (about what a list records in play, L36),
+    /// closed and kept alive. A measurement with a check; run alone with
+    /// `cargo test --locked -p victory-gpu --lib -- --ignored --nocapture
+    /// host_lists_on_shared_allocators_take_less_shared_memory`.
+    #[test]
+    #[ignore = "measurement"]
+    fn host_lists_on_shared_allocators_take_less_shared_memory() {
+        let Some(host) = super::host() else { return };
+        const LISTS: usize = 512;
+        const CALLS: usize = 1600;
+        let in_use = || host.video_memory().map_or(0, |m| m[3]) as i64;
+        let cost = |shared: bool| {
+            let start = in_use();
+            let lists: Vec<super::HostList> = (0..LISTS)
+                .map(|_| {
+                    let list = host.make_list_on(shared).unwrap();
+                    for _ in 0..CALLS {
+                        record(&list);
+                    }
+                    list.close();
+                    list
+                })
+                .collect();
+            let used = in_use() - start;
+            drop(lists);
+            used
+        };
+        let own = cost(false);
+        let shared = cost(true);
+        let mb = |b: i64| b as f64 / f64::from(1 << 20);
+        println!(
+            "{LISTS} host lists, {CALLS} calls each, closed and alive: each on its own allocator \
+             {:.0} MB shared ({:.0} KB a list), on shared allocators {:.0} MB ({:.0} KB a list)",
+            mb(own),
+            mb(own) * 1024.0 / LISTS as f64,
+            mb(shared),
+            mb(shared) * 1024.0 / LISTS as f64,
+        );
+        assert!(shared * 4 < own, "shared {shared} bytes, own {own} bytes");
+    }
+}
 
 /// An upload a list's prelude records ([`HostList::uploads_left_out`]): the
 /// staging buffer, and the host copy it goes into.
@@ -1531,7 +2195,10 @@ type Upload = (
 /// it; lists that name no texture never have one, and every host list was
 /// made with one all the same: twice the host objects per list, for the
 /// title's 630 lists and for every list made anew.
-/// `VICTORY_LAZY_PRELUDE=0`: made with the list, as before.
+/// `VICTORY_LAZY_PRELUDE=0`: made with the list, as before; not where
+/// preludes share the submission's allocator ([`shared_preludes`]), whose
+/// preludes are made at the first submission that needs one, whatever it
+/// says (`VICTORY_SHARED_PRELUDES=0` lets it act again).
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
@@ -5123,6 +5790,30 @@ impl Host {
         list
     }
 
+    /// A closed list for a host list's prelude, made on the submission's
+    /// allocator ([`shared_preludes`]), with no allocator of its own.
+    fn make_shared_prelude(&self, on: &ID3D12CommandAllocator) -> Option<ListPrelude> {
+        // SAFETY: plain object creation; the list is closed at once, before
+        // another is opened on the allocator.
+        let made: windows::core::Result<ID3D12GraphicsCommandList> = unsafe {
+            (|| {
+                let list: ID3D12GraphicsCommandList =
+                    self.device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, on, None)?;
+                list.Close()?;
+                Ok(list)
+            })()
+        };
+        LISTS[1].fetch_add(1, Ordering::Relaxed);
+        match made {
+            Ok(list) => Some((None, list)),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host list for a prelude");
+                None
+            }
+        }
+    }
+
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
@@ -5148,20 +5839,47 @@ impl Host {
     }
 
     fn make_list(&self) -> windows::core::Result<HostList> {
-        // SAFETY: plain object creation.
+        self.make_list_on(shared_allocators())
+    }
+
+    /// A host list, open, on an allocator of its own or on a shared one
+    /// (`shared`, [`shared_allocators`]).
+    fn make_list_on(&self, shared: bool) -> windows::core::Result<HostList> {
+        // SAFETY: plain object creation; a shared allocator taken has no
+        // other list open on it.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let (allocator, list, recording) = if shared {
+                let (slot, allocator) = take_shared_allocator(Some(self))?;
+                let made: windows::core::Result<ID3D12GraphicsCommandList> = self
+                    .device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None);
+                match made {
+                    Ok(list) => (None, list, Some(SharedRecording { slot, open: true })),
+                    Err(e) => {
+                        let_go_shared(slot, true);
+                        return Err(e);
+                    }
+                }
+            } else {
+                let allocator: ID3D12CommandAllocator = self
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None,
+                )?;
+                (Some(allocator), list, None)
+            };
             let prelude = OnceLock::new();
-            if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+            // (A prelude on the submission's allocator is made at the first
+            // submission that needs one.)
+            if !lazy_prelude() && !shared_preludes() {
+                let _ = prelude.set(
+                    self.make_prelude()
+                        .map(|(allocator, list)| (Some(allocator), list)),
+                );
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -5188,6 +5906,7 @@ impl Host {
             }
             Ok(HostList {
                 allocator,
+                shared: Mutex::new(recording),
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -6805,6 +7524,8 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        // The allocator this submission's preludes share, if they do.
+        let mut prelude_allocator = PreludeAllocator::default();
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -6812,7 +7533,7 @@ impl Host {
             // What the submission found changed of the textures the list
             // samples without its own upload goes into its prelude.
             let uploads = list.uploads_left_out(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = list.prelude(&uploads, &mut prelude_allocator) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -6827,6 +7548,9 @@ impl Host {
             ));
             lists.push(list.list.cast().ok());
         }
+        // Its preludes are recorded: the allocator is free again once this
+        // submission (numbered above) has finished.
+        prelude_allocator.let_go();
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
@@ -7511,6 +8235,17 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.list.closed();
+        if !self.shares() {
+            return;
+        }
+        // On a shared allocator: the next list may open on it, and the
+        // recording is kept until the list lets it go.
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(recording) = shared.as_mut().filter(|r| r.open) {
+            recording.open = false;
+            shared_pool().closed(recording.slot);
+        }
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -7536,12 +8271,79 @@ impl HostList {
     }
 
     /// Only after the list's last submission finished (every one is waited
-    /// for).
+    /// for): its own allocator is reset here, and with shared allocators
+    /// its recording is let go, which lets the allocator be reset once no
+    /// other list's recording is kept on it ([`SharedAllocators`]). Each
+    /// caller: the title's list `Reset` (`crate::list`: its host list was
+    /// run in place by a waited submission, or it is a closed one taken at
+    /// the reset), `crate::list::recycle` (after a waited submission, or a
+    /// flight's landing plus the bury lag, [`land`]), the card's steps'
+    /// list taken from their pool (after its flight landed) and the
+    /// present's copy (after a waited submission, or once [`FINISHED`]
+    /// reaches its flight).
     pub(crate) fn reset(&self) {
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
+        self.clear_recording();
+        self.reopen();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::ResetNs,
+            started.elapsed().as_nanos() as u64,
+        );
+    }
+
+    /// With shared allocators: the first part of [`HostList::reset`], with
+    /// the same callers' guarantee. What the list kept for its commands
+    /// goes and its recording is let go; the list stays closed, holding no
+    /// allocator, until [`HostList::open`] (`crate::list::recycle`).
+    pub(crate) fn clear(&self) {
+        self.changed_something();
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let _clearing = crate::timeline::span("clearing a host list");
+        self.clear_recording();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::ResetNs,
+            started.elapsed().as_nanos() as u64,
+        );
+    }
+
+    /// With shared allocators: the second part of [`HostList::reset`], for
+    /// a list [`HostList::clear`] left closed. It opens on a shared
+    /// allocator, with nothing recorded (`crate::list::fresh_list`).
+    pub(crate) fn open(&self) {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let _opening = crate::timeline::span("opening a host list");
+        self.reopen();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::ResetNs,
+            started.elapsed().as_nanos() as u64,
+        );
+    }
+
+    /// Whether the list records on shared allocators
+    /// ([`shared_allocators`]), and is reset in two parts in the pool.
+    pub(crate) fn shares(&self) -> bool {
+        self.allocator.is_none()
+    }
+
+    /// The slot of the shared allocator its recording is on, and whether
+    /// the list is open on it (tests).
+    #[cfg(test)]
+    fn shared_slot(&self) -> Option<(usize, bool)> {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.as_ref().map(|r| (r.slot, r.open))
+    }
+
+    /// What the list kept for its commands goes ([`HostList::reset`]), and
+    /// its recording on a shared allocator.
+    fn clear_recording(&self) {
         self._alive.used();
         // What it recorded since its last reset, unless it was parked:
         // closed empty when its title list was sent.
@@ -7567,19 +8369,65 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        self.let_go_recording();
+    }
+
+    /// The list opens again with nothing recorded: on its own allocator,
+    /// reset first, or on a shared one ([`HostList::open_on_shared`]).
+    fn reopen(&self) {
         // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+        let reset = match &self.allocator {
+            Some(allocator) => unsafe {
+                allocator
+                    .Reset()
+                    .and_then(|()| self.list.Reset(allocator, None))
+            },
+            None => self.open_on_shared(),
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
-        // (The reset itself is no call of the next recording.)
+        // (The reset itself is no call of the next recording: the list is
+        // open again with nothing recorded.)
         let _ = self.list.take_calls();
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+        self.list.opened();
+    }
+
+    /// The list opens on a shared allocator ([`take_shared_allocator`]),
+    /// having let go of any recording it still kept.
+    fn open_on_shared(&self) -> windows::core::Result<()> {
+        self.let_go_recording();
+        let (slot, allocator) = take_shared_allocator(made_host())?;
+        // SAFETY: a closed list that is not executing; no other list is
+        // open on the allocator.
+        match unsafe { self.list.Reset(&allocator, None) } {
+            Ok(()) => {
+                let open = SharedRecording { slot, open: true };
+                *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(open);
+                Ok(())
+            }
+            Err(e) => {
+                let_go_shared(slot, true);
+                Err(e)
+            }
+        }
+    }
+
+    /// With shared allocators: the list lets go of its recording
+    /// ([`SharedAllocators::let_go`]), at a reset or when it is dropped. A
+    /// list still open is closed first, without what is held: what it
+    /// recorded never runs, and no allocator is reset while a list records
+    /// on it.
+    fn let_go_recording(&self) {
+        if !self.shares() {
+            return;
+        }
+        let recording = self.shared.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(recording) = recording else { return };
+        if recording.open {
+            self.list.close_unrun();
+        }
+        let_go_shared(recording.slot, recording.open);
     }
 
     /// The list is now at `now` ([`Where`], the memory line).
@@ -7871,8 +8719,13 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. And it
     /// uploads the textures the list samples without its own upload that
     /// the submission found changed (`uploads`,
-    /// [`HostList::uploads_left_out`]).
-    fn prelude(&self, uploads: &[Upload]) -> Option<ID3D12CommandList> {
+    /// [`HostList::uploads_left_out`]). Where [`shared_preludes`], it is
+    /// recorded on the submission's allocator (`shared`).
+    fn prelude(
+        &self,
+        uploads: &[Upload],
+        shared: &mut PreludeAllocator,
+    ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7957,17 +8810,51 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
+        // Where preludes share the submission's allocator, that one (taken
+        // at the submission's first prelude); else the prelude's own.
+        let shared_on: Option<ID3D12CommandAllocator> = if shared_preludes() {
+            match host().map(|h| shared.get(h).cloned()) {
+                Some(Ok(allocator)) => Some(allocator),
+                Some(Err(e)) => fail(format_args!(
+                    "no allocator for a submission's state preludes ({e})"
+                )),
+                None => fail(format_args!("no host list for a state prelude")),
+            }
+        } else {
+            None
+        };
+        let Some((own, list)) = self
             .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
+            .get_or_init(|| {
+                host().and_then(|h| match &shared_on {
+                    Some(on) => h.make_shared_prelude(on),
+                    None => h
+                        .make_prelude()
+                        .map(|(allocator, list)| (Some(allocator), list)),
+                })
+            })
             .as_ref()
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // (The switch is read once, so a prelude made on a submission's
+        // allocator is never recorded on its own one, which it has not.)
+        let Some(allocator) = shared_on.as_ref().or(own.as_ref()) else {
+            fail(format_args!("no allocator for a state prelude"));
+        };
         // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        // for); its own allocator, reset here, records nothing else, and the
+        // submission's is reset only once every submission that recorded on
+        // it has finished ([`PreludeAllocator`]), and records one list at a
+        // time: the submission's preludes, one after another on this thread,
+        // each closed before the next. The textures are live.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
+            let reset = if shared_on.is_some() {
+                Ok(())
+            } else {
+                allocator.Reset()
+            };
+            reset.and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
@@ -12955,6 +13842,28 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::bury_lag_default(true, true), 16);
     }
 
+    /// Where little RAM limits the budgets, a submission's preludes share
+    /// one allocator, unless `VICTORY_SHARED_PRELUDES=0`.
+    #[test]
+    fn little_ram_records_a_submissions_preludes_on_one_allocator() {
+        use std::ffi::OsStr;
+        assert!(super::shared_preludes_for(None, true));
+        assert!(super::shared_preludes_for(Some(OsStr::new("1")), true));
+        assert!(super::shared_preludes_for(Some(OsStr::new("")), true));
+        assert!(!super::shared_preludes_for(Some(OsStr::new("0")), true));
+        // `1` turns it on on a larger PC too.
+        assert!(super::shared_preludes_for(Some(OsStr::new("1")), false));
+    }
+
+    /// Elsewhere each prelude keeps an allocator of its own, as before.
+    #[test]
+    fn enough_ram_keeps_an_allocator_for_each_prelude() {
+        use std::ffi::OsStr;
+        assert!(!super::shared_preludes_for(None, false));
+        assert!(!super::shared_preludes_for(Some(OsStr::new("0")), false));
+        assert!(!super::shared_preludes_for(Some(OsStr::new("")), false));
+    }
+
     #[test]
     fn enough_ram_buries_lists_64_submissions_late() {
         assert_eq!(super::bury_lag_default(false, false), 64);
@@ -12972,5 +13881,173 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(spare_limit_for(false, false, false), SPARE_MOST);
         assert_eq!(spare_limit_for(false, true, true), SPARE_MOST);
     }
-}
 
+    /// A host list is open with nothing recorded when made and when reset,
+    /// open and used after its first call, and not open once closed: the
+    /// memory line's counts of open lists (diagnostics builds,
+    /// [`super::rec::OPEN`]; part 2 of the 16 GB plan, T20.3).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_host_list_is_open_and_empty_until_its_first_call() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        };
+        let Some(host) = super::host() else { return };
+        let barriers = [D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }];
+        let list = host.new_list().unwrap();
+        assert_eq!(list.list.open_state(), (true, true), "made");
+        // SAFETY: an open list, a UAV barrier on no resource.
+        unsafe { list.list.ResourceBarrier(&barriers) };
+        assert_eq!(list.list.open_state(), (true, false), "after a call");
+        list.close();
+        assert_eq!(list.list.open_state(), (false, false), "closed");
+        list.reset();
+        assert_eq!(list.list.open_state(), (true, true), "reset");
+        list.close();
+        assert_eq!(
+            list.list.open_state(),
+            (false, false),
+            "closed with nothing recorded"
+        );
+    }
+
+    /// What a host list costs in memory, for `ram-16gb.md` T5.3 and T5.4: the
+    /// process's private bytes and the PC's memory shared with the card for
+    /// 512 new lists (each with its allocator and prelude), then after each
+    /// records 1,800 calls (the mean of the largest recordings of the lists
+    /// alive in run 29's play: copies and barriers here, real draws are
+    /// larger), closes and resets, then after they go; then command
+    /// allocators alone, lists made one after another on one allocator, and
+    /// 512 preludes, each with its own allocator and all on one
+    /// ([`super::shared_preludes`]). A measurement, not a check (part 2 of
+    /// the 16 GB plan, L22); run alone with `cargo test --locked -p
+    /// victory-gpu --features diagnostics --lib -- --ignored --nocapture
+    /// what_a_host_list_costs`.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "measurement"]
+    fn what_a_host_list_costs() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        };
+        let Some(host) = super::host() else { return };
+        const LISTS: usize = 512;
+        const CALLS: usize = 1800;
+        let look = || {
+            (
+                super::private_bytes(),
+                host.video_memory().map_or(0, |m| m[3]),
+            )
+        };
+        let mb = |from: (u64, u64), to: (u64, u64)| {
+            let d = |a: u64, b: u64| (b as i64 - a as i64) as f64 / f64::from(1 << 20);
+            (d(from.0, to.0), d(from.1, to.1))
+        };
+        let (from, _) = host.shared_buffer(256).unwrap();
+        let (to, _) = host.shared_buffer(256).unwrap();
+        let barriers = [D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }];
+        let start = look();
+        let lists: Vec<super::HostList> = (0..LISTS).map(|_| host.new_list().unwrap()).collect();
+        let made = look();
+        for list in &lists {
+            for _ in 0..CALLS / 2 {
+                // SAFETY: an open list; two buffers of 256 bytes of ours, and
+                // a UAV barrier on no resource.
+                unsafe {
+                    list.list.CopyBufferRegion(&to, 0, &from, 0, 256);
+                    list.list.ResourceBarrier(&barriers);
+                }
+            }
+            list.close();
+        }
+        let recorded = look();
+        for list in &lists {
+            list.reset();
+        }
+        let reset = look();
+        drop(lists);
+        let gone = look();
+        let per = |(p, s): (f64, f64)| {
+            format!(
+                "{:.0} MB private, {:.0} MB shared ({:.0} KB and {:.0} KB a list)",
+                p,
+                s,
+                p * 1024.0 / LISTS as f64,
+                s * 1024.0 / LISTS as f64
+            )
+        };
+        println!("{LISTS} host lists made: {}", per(mb(start, made)));
+        println!(
+            "then {CALLS} calls each, closed: {}",
+            per(mb(made, recorded))
+        );
+        println!("then reset: {}", per(mb(recorded, reset)));
+        println!("then gone: {}", per(mb(reset, gone)));
+        // The same split by object: command allocators alone, then lists
+        // made one after another on a single allocator (each closed before
+        // the next is made, as D3D12 asks).
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList,
+        };
+        let start = look();
+        // SAFETY (all three): plain object creation, and closing lists of ours.
+        let allocators: Vec<ID3D12CommandAllocator> = (0..LISTS)
+            .map(|_| {
+                unsafe {
+                    host.device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                }
+                .unwrap()
+            })
+            .collect();
+        let made = look();
+        println!("{LISTS} command allocators alone: {}", per(mb(start, made)));
+        let one: ID3D12CommandAllocator = unsafe {
+            host.device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        }
+        .unwrap();
+        let start = look();
+        let lists: Vec<ID3D12GraphicsCommandList> = (0..LISTS)
+            .map(|_| unsafe {
+                let list: ID3D12GraphicsCommandList = host
+                    .device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &one, None)
+                    .unwrap();
+                list.Close().unwrap();
+                list
+            })
+            .collect();
+        let made = look();
+        println!(
+            "{LISTS} command lists on one allocator: {}",
+            per(mb(start, made))
+        );
+        drop((allocators, lists));
+        // Preludes, each with its own allocator, and all on one
+        // (`VICTORY_SHARED_PRELUDES`).
+        let start = look();
+        let own: Vec<_> = (0..LISTS).map(|_| host.make_prelude().unwrap()).collect();
+        let made = look();
+        println!(
+            "{LISTS} preludes, each its own allocator: {}",
+            per(mb(start, made))
+        );
+        let start = look();
+        let shared: Vec<_> = (0..LISTS)
+            .map(|_| host.make_shared_prelude(&one).unwrap())
+            .collect();
+        let made = look();
+        println!(
+            "{LISTS} preludes on one allocator: {}",
+            per(mb(start, made))
+        );
+        drop((own, shared, one));
+    }
+}

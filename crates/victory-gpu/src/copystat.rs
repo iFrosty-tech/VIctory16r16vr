@@ -853,10 +853,30 @@ fn log_memory_map() {
 /// recording (`calls`), and, since the last line (`recent`), recordings,
 /// their calls, and the most in one; then the lists the sweep destroyed
 /// since the start (`swept`, `crate::list::SWEPT`): how many, the sum of
-/// their most calls, and the bytes of scratch they kept.
-fn host_lists_text(at: &[u64], calls: u64, recent: [u64; 3], swept: [u64; 3]) -> String {
+/// their most calls, and the bytes of scratch they kept; then the lists
+/// open now and, of them, those with nothing recorded since they were
+/// opened (`open`, `crate::host::rec::OPEN`); with
+/// `VICTORY_SHARED_ALLOCATORS=1`, the allocators the host lists share
+/// (`shared`, `crate::host::shared_allocator_counts`): alive, open,
+/// filling, full and free.
+fn host_lists_text(
+    at: &[u64],
+    calls: u64,
+    recent: [u64; 3],
+    swept: [u64; 3],
+    open: [u64; 2],
+    shared: Option<[u64; 5]>,
+) -> String {
     let [recordings, recorded, most] = recent;
     let [destroyed, scratch, destroyed_calls] = swept;
+    let [open, empty] = open;
+    let shared = shared.map_or(String::new(), |[alive, open, filling, full, free]| {
+        format!(
+            "; allocators the host lists share (VICTORY_SHARED_ALLOCATORS=1): {alive} alive: \
+             {open} with a list open, {filling} filling (they take the next list), {full} full \
+             (they wait for their lists to be let go), {free} free"
+        )
+    });
     format!(
         "memory, host lists: {} alive: {} idle in the pool, {} parked on title lists, {} in \
          flight, {} buried, {} elsewhere (being recorded, queued, not used yet, the host's own); \
@@ -864,7 +884,8 @@ fn host_lists_text(at: &[u64], calls: u64, recent: [u64; 3], swept: [u64; 3]) ->
          sum of each alive list's most; since the last line {} recordings of {} calls, the most \
          {} in one; destroyed by the sweep since the start (idle in the pool for more than 2 s, \
          where little RAM limits the budgets): {} lists, {} calls the sum of their most, {} MB \
-         of scratch they kept",
+         of scratch they kept; open now (made or reset, and not closed since): {} lists, of \
+         them {} with nothing recorded since they were opened{}",
         at.iter().sum::<u64>(),
         at[1],
         at[2],
@@ -877,7 +898,10 @@ fn host_lists_text(at: &[u64], calls: u64, recent: [u64; 3], swept: [u64; 3]) ->
         most,
         destroyed,
         destroyed_calls,
-        scratch >> 20
+        scratch >> 20,
+        open,
+        empty,
+        shared
     )
 }
 
@@ -886,7 +910,14 @@ mod host_lists_tests {
     /// The counts are printed by name, alive being their sum.
     #[test]
     fn the_host_list_line_names_each_count() {
-        let text = super::host_lists_text(&[5, 1, 2, 3, 4], 900, [6, 70, 30], [7, 3 << 20, 400]);
+        let text = super::host_lists_text(
+            &[5, 1, 2, 3, 4],
+            900,
+            [6, 70, 30],
+            [7, 3 << 20, 400],
+            [12, 8],
+            None,
+        );
         assert_eq!(
             text,
             "memory, host lists: 15 alive: 1 idle in the pool, 2 parked on title lists, 3 in \
@@ -895,7 +926,32 @@ mod host_lists_tests {
              allocators: 900 the sum of each alive list's most; since the last line 6 \
              recordings of 70 calls, the most 30 in one; destroyed by the sweep since the \
              start (idle in the pool for more than 2 s, where little RAM limits the \
-             budgets): 7 lists, 400 calls the sum of their most, 3 MB of scratch they kept"
+             budgets): 7 lists, 400 calls the sum of their most, 3 MB of scratch they kept; \
+             open now (made or reset, and not closed since): 12 lists, of them 8 with nothing \
+             recorded since they were opened"
+        );
+    }
+
+    /// With `VICTORY_SHARED_ALLOCATORS=1` the line ends with the shared
+    /// allocators: alive, then how many are open, filling, full and free.
+    #[test]
+    fn the_host_list_line_names_the_shared_allocators_when_they_are_on() {
+        let text = super::host_lists_text(
+            &[5, 1, 2, 3, 4],
+            900,
+            [6, 70, 30],
+            [7, 3 << 20, 400],
+            [12, 8],
+            Some([10, 4, 3, 2, 1]),
+        );
+        assert!(
+            text.ends_with(
+                "of them 8 with nothing recorded since they were opened; allocators the host \
+                 lists share (VICTORY_SHARED_ALLOCATORS=1): 10 alive: 4 with a list open, 3 \
+                 filling (they take the next list), 2 full (they wait for their lists to be \
+                 let go), 1 free"
+            ),
+            "{text}"
         );
     }
 }
@@ -1141,12 +1197,18 @@ fn log_memory() {
         );
     }
     // Host lists by where they are, and what they recorded (their
-    // allocators keep the memory of their largest recording).
+    // allocators keep the memory of their largest recording); those open,
+    // each holding its allocator.
     let at: Vec<u64> = crate::host::WHERE.iter().map(|w| w.load(Relaxed)).collect();
     let calls = crate::host::CALLS[0].load(Relaxed);
     let recent = [1, 2, 3].map(|i| crate::host::CALLS[i].swap(0, Relaxed));
     let swept = crate::list::SWEPT.each_ref().map(|s| s.load(Relaxed));
-    tracing::info!("{}", host_lists_text(&at, calls, recent, swept));
+    let open = crate::host::rec::OPEN.each_ref().map(|o| o.load(Relaxed));
+    let shared = crate::host::shared_allocator_counts();
+    tracing::info!(
+        "{}",
+        host_lists_text(&at, calls, recent, swept, open, shared)
+    );
     // Round 2: what the view table still holds and what goes around it,
     // what host lists cost, the card's share that is the layer's own or
     // the title's no more, and which big blocks are ours.
