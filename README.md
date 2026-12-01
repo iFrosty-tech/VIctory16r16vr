@@ -55,7 +55,7 @@ into a versioned store that is kept between builds. Ray tracing stays optional
 and off by default. The picture comes after the frame rate: texture pop-in and
 lighting that is too bright or too dark when walking indoors are next in line.
 
-## Where it stands (2026-11-30)
+## Where it stands (2026-12-01)
 
 Two PCs, both on Windows 11, the Series X profile and ray tracing off. The RX
 7900 XTX numbers are VIctory-7900XTX's, measured on its PC.
@@ -65,7 +65,7 @@ Two PCs, both on Windows 11, the Series X profile and ray tracing off. The RX
 | CPU | Intel i9-12900K | Intel i9-9900K |
 | RAM | 64 GB | **16 GB** |
 | GPU | Radeon RX 7900 XTX | Radeon **RX 6800 16 GB** |
-| State | Runs: city street at about 53 ms a frame (about 19 fps), about 35 GB of private memory | **Loads and plays**: about 8 to 9 fps in the world (115 ms a frame, median), up to 15 minutes held with no device loss; 26 to 31 GB of private memory |
+| State | Runs: city street at about 53 ms a frame (about 19 fps), about 35 GB of private memory | **Loads and plays**: about 9.4 fps in the world (106 ms a frame, median), up to 45 minutes held with no device loss; about 26.5 GB of private memory, 5.1 GB of the 7.5 GB the PC shares with the card |
 
 Until 2026-11-30 every run on the target PC lost the GPU (a device reset) about
 10 s after the loading burst's first world draws, about a minute after the
@@ -77,8 +77,18 @@ ten resets in a row before. Two brakes that made the title's own threads wait
 whenever free RAM was short are now off by default: on a 16 GB PC free RAM stays
 short all through play, and play went from 303 to about 115 ms a frame.
 
-Measured with the diagnostics build (`-LowRam -Build diag`); the release build
-has not been measured on the 16 GB PC yet. Every change aimed at the 16 GB PC is
+On 2026-12-01: each command allocator keeps about 1 MiB of the PC's memory
+shared with the card for as long as it lives, and every host list's prelude
+had one of its own; a submission's preludes now share one, which gave back
+0.8 GB of that memory and 1.1 GB of private bytes. With that room, two more
+brakes are off by default, those that held textures and copies of title
+memory back in the Floor band: with them, the room around the player was never
+drawn on the 16 GB PC, only the player and the yard through the window. Now the
+scene is drawn whole, at about 106 ms a frame.
+
+Measured with the diagnostics build (`-LowRam -Build diag`) and with the
+release build a player runs (`-LowRam`), which draws the scene whole at about
+104 ms a frame (9.6 fps) on the new defaults. Every change aimed at the 16 GB PC is
 measured on a real run, the way [docs/memory.md](docs/memory.md) describes; the
 logbooks are [odd/tasks/ram-16gb.md](odd/tasks/ram-16gb.md) and
 [odd/tasks/ram-16gb-part2.md](odd/tasks/ram-16gb-part2.md).
@@ -94,7 +104,8 @@ logbooks are [odd/tasks/ram-16gb.md](odd/tasks/ram-16gb.md) and
 ```text
 reset in loading, runs 1-23         -   (never got there)
 plays, brakes on in play       303 ms  ███████████████████████████████████████████▎
-plays, waiting brakes off     ~115 ms  ████████████████▍   ← now
+plays, waiting brakes off     ~115 ms  ████████████████▍
+plays, content brakes off     ~106 ms  ███████████████▏    ← now
 the goal: 30 fps              33.3 ms  ████▊
 ```
 
@@ -245,11 +256,13 @@ measurements are in [docs/findings.md](docs/findings.md).
 
 <img align="right" width="200" src="https://media.giphy.com/media/13HgwGsXF0aiGY/giphy.gif" alt="Moss from The IT Crowd types calmly while the computer next to him is on fire">
 
-- **On the 16 GB PC, memory is near its limits in long play**: in a 15-minute
-  run the card's memory reached 95 % of its budget and the PC's memory shared
-  with the card about 90 %, and the working set peaks at 12 to 13 GB. Runs of
-  30 minutes and of the release build are still to be made; see
-  [Where it stands](#where-it-stands-2026-11-30).
+- **On the 16 GB PC, the intro's next scenes come near the memory budgets**:
+  in a 33-minute run the PC's memory shared with the card went over its budget
+  by about 100 MB as the intro moved on to its next scenes (before the shared
+  preludes gave back 0.8 GB of it), and the working set peaks at about 12 GB in
+  the first two minutes. An unattended run stays on the first scene (it held
+  45 minutes), so a run through those scenes on the new defaults is still to be
+  made; see [Where it stands](#where-it-stands-2026-12-01).
 - Trees, signs and far objects flicker in the distance in some places.
 - Lighting is too bright or too dark after walking indoors, until the title has
   run for a while; rooms with little direct light are too dark without `-RayTracing`.
