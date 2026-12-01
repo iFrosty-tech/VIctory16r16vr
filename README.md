@@ -65,7 +65,7 @@ Two PCs, both on Windows 11, the Series X profile and ray tracing off. The RX
 | CPU | Intel i9-12900K | Intel i9-9900K |
 | RAM | 64 GB | **16 GB** |
 | GPU | Radeon RX 7900 XTX | Radeon **RX 6800 16 GB** |
-| State | Runs: city street at about 53 ms a frame (about 19 fps), about 35 GB of private memory | **Loads and plays**: about 9.4 fps in the world (106 ms a frame, median), up to 45 minutes held with no device loss; about 26.5 GB of private memory, 5.1 GB of the 7.5 GB the PC shares with the card |
+| State | Runs: city street at about 53 ms a frame (about 19 fps), about 35 GB of private memory | **Loads and plays**: about 9.4 fps in the world (106 ms a frame, median), up to 45 minutes held with no device loss; about 26 GB of private memory, 3.3 to 4.6 GB of the 7.5 GB the PC shares with the card (6.2 GB at most through the intro's next scene's load) |
 
 Until 2026-11-30 every run on the target PC lost the GPU (a device reset) about
 10 s after the loading burst's first world draws, about a minute after the
@@ -87,9 +87,11 @@ drawn on the 16 GB PC, only the player and the yard through the window. Now the
 scene is drawn whole, at about 106 ms a frame.
 
 The host lists themselves now share command allocators on such a PC, about 150
-instead of one each for some 1,100 lists. In a 20-minute run it held at 107 ms a
-frame with no device loss, and the memory shared with the card stayed at 4.0 to
-4.2 GB, about 1 GB lower. When memory is so short that no allocator can be made,
+instead of one each for some 1,100 lists. Five runs on it (20 to 35 minutes, 2 h 15
+min in all) had no device loss, at 106 to 112 ms a frame, and the memory shared
+with the card stayed at 3.3 to 4.6 GB, about 1 GB lower; through the load of the
+intro's next scene, where it once went over its budget, it peaked at 6.2 GB.
+When memory is so short that no allocator can be made,
 a list goes without one, as when a new host list cannot be made, instead of
 ending the process. `VICTORY_SHARED_ALLOCATORS=0` gives each list its own
 allocator again.
@@ -264,14 +266,14 @@ measurements are in [docs/findings.md](docs/findings.md).
 
 <img align="right" width="200" src="https://media.giphy.com/media/13HgwGsXF0aiGY/giphy.gif" alt="Moss from The IT Crowd types calmly while the computer next to him is on fire">
 
-- **On the 16 GB PC, the intro's next scenes come near the memory budgets**:
-  in a 33-minute run the PC's memory shared with the card went over its budget
-  by about 100 MB as the intro moved on to its next scenes (before the shared
-  preludes gave back 0.8 GB of it, and the shared host allocators about
-  1 GB more), and the working set peaks at about 12 GB in
-  the first two minutes. An unattended run stays on the first scene (it held
-  45 minutes), so a run through those scenes on the new defaults is still to be
-  made; see [Where it stands](#where-it-stands-2026-12-01).
+- **On the 16 GB PC, the intro's next scene is the tightest point for memory**:
+  through its load the PC's memory shared with the card peaks at about 6.2 GB of
+  its 7.5 GB budget (it went over by about 100 MB before the shared preludes and
+  the shared host allocators gave back about 1.8 GB), and the working set peaks
+  at about 12 GB in the first two minutes. The character stays put until the
+  controller moves the view, so unattended runs stay on the first scene (held up
+  to 45 minutes); the next scene itself has been held for minutes, not for the
+  30 the 16 GB goal asks for; see [Where it stands](#where-it-stands-2026-12-01).
 - Trees, signs and far objects flicker in the distance in some places.
 - Lighting is too bright or too dark after walking indoors, until the title has
   run for a while; rooms with little direct light are too dark without `-RayTracing`.
