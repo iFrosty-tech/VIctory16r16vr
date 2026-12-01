@@ -478,10 +478,10 @@ shows:
   kept), and the scratch they kept. All zero on a larger PC and with
   `VICTORY_SWEEP=0`.
 - **Open now**: the lists made or reset and not closed since (idle lists in
-  the pool are kept open, but with `VICTORY_SHARED_ALLOCATORS=1`), and of
+  the pool are kept open, except with `VICTORY_SHARED_ALLOCATORS=1`), and of
   them those with nothing recorded since
   they were opened (no call on the list yet; `crates/victory-gpu/src/host/rec.rs`,
-  `OPEN`). Each host list has an allocator of its own, which keeps its
+  `OPEN`). Without that switch each host list has an allocator of its own, which keeps its
   first block of commands, about 1 MiB of the PC's memory shared with the
   card, for as long as it lives. An allocator takes one open list at a
   time, so lists that shared allocators would need one for each list open

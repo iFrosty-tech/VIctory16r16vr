@@ -1685,9 +1685,9 @@ const SHARED_KEPT: usize = 16;
 ///   takes none until its recordings are let go;
 /// - free: no list open and no recording kept: it is reset when taken.
 ///
-/// A closed recording is kept until its host list is reset to record again
-/// or dropped, each only after the list's last submission has finished
-/// ([`HostList::reset`]), so an allocator is reset only once no list
+/// A closed recording is kept until its host list is reset to record again,
+/// cleared to wait in the pool, or dropped, each only after the list's last
+/// submission has finished ([`HostList::reset`]), so an allocator is reset only once no list
 /// recorded on it may still run.
 struct SharedAllocators<T> {
     slots: Vec<Option<SharedSlot<T>>>,

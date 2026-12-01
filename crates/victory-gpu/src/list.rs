@@ -363,7 +363,8 @@ pub(crate) static SWEPT: [std::sync::atomic::AtomicU64; 3] =
 /// idle in the pool for more than [`IDLE_FOR_MS`] where little RAM limits
 /// the budgets ([`stale_idle`]), and says how many. Each came through
 /// [`recycle`]: its last submission has run, or it was never sent
-/// ([`let_go_unsent`]), and it was reset there.
+/// ([`let_go_unsent`]), and it was reset there (cleared and left closed
+/// with `VICTORY_SHARED_ALLOCATORS=1`).
 #[cfg(windows)]
 pub(crate) fn let_go_idle(now: u64) -> usize {
     use std::sync::atomic::Ordering::Relaxed;
