@@ -202,7 +202,7 @@ flowchart TB
 
 | Lever | What it does where little RAM limits the budgets |
 |---|---|
-| Smaller budgets | Less send memory (256 MiB instead of 768 MiB), fewer idle staging blocks and snapshot buffers, smaller windows of title memory |
+| Smaller budgets | Less send memory (256 MiB instead of 768 MiB), fewer idle staging blocks and snapshot buffers, smaller windows of title memory; a submission's preludes share one command allocator instead of one each (about 1 MiB of shared memory per allocator) |
 | Fewer workers | At most 4 for pipelines, DirectStorage and `victory warm` |
 | Card-side copies | Windows of title memory, and copies of title buffers no shader writes, stay on the card alone or in card memory the CPU maps |
 | Let go early | Host lists idle in the pool, relay and read-back buffers unused for 2 s, shaders' host code once the workers drain; lists that have run, and what submissions let go, wait 16 submissions instead of 64 |

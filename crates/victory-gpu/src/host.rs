@@ -1477,7 +1477,7 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    prelude: OnceLock<Option<ListPrelude>>,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -1519,6 +1519,105 @@ pub(crate) struct HostList {
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
+/// A host list's prelude: an allocator of its own (none where the
+/// submission's allocator records it, [`shared_preludes`]) and a closed list.
+type ListPrelude = (Option<ID3D12CommandAllocator>, ID3D12GraphicsCommandList);
+
+/// Whether the preludes of one submission are recorded on one allocator
+/// ([`PreludeAllocator`]) rather than each on its host list's own.
+/// [`shared_preludes_for`] by `VICTORY_SHARED_PRELUDES` and whether little
+/// RAM limits the budgets.
+fn shared_preludes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        shared_preludes_for(
+            std::env::var_os("VICTORY_SHARED_PRELUDES").as_deref(),
+            crate::residency::limited_host_ram(),
+        )
+    })
+}
+
+/// Where little RAM limits the budgets (`limited`), on unless the switch
+/// (`asked`) is `0`; elsewhere off unless it is `1`. An allocator keeps the
+/// first block of commands a list was opened on it with, about 1 MiB of the
+/// PC's memory shared with the card, for as long as it lives (a prelude on
+/// an allocator that has one, 64 KB; part 2 of the 16 GB plan, L22 and L24),
+/// and every host list's prelude had an allocator of its own. On a 16 GB PC
+/// 94 % of the host lists made had a prelude (run 31: 8,610 for 9,200), and
+/// 1,050–1,130 host lists were alive in play, so up to about 1 GB of a
+/// 7.5 GB budget. A submission's preludes are recorded one after another on
+/// its submitting thread, so one allocator takes them all.
+fn shared_preludes_for(asked: Option<&std::ffi::OsStr>, limited: bool) -> bool {
+    match asked.and_then(|v| v.to_str()) {
+        Some("0") => false,
+        Some("1") => true,
+        _ => limited,
+    }
+}
+
+/// The most allocators of preludes kept free between submissions
+/// ([`PreludeAllocator`]); more are let go.
+const PRELUDE_ALLOCATORS_KEPT: usize = 64;
+
+/// Allocators of preludes whose last submission has finished, ready to be
+/// reset and recorded on again.
+static FREE_PRELUDE_ALLOCATORS: Mutex<Vec<ID3D12CommandAllocator>> = Mutex::new(Vec::new());
+
+/// The allocator one submission records its lists' preludes on, where
+/// [`shared_preludes`]: taken at its first prelude ([`HostList::prelude`]),
+/// free or new, and let go when the submission's lists are in
+/// ([`PreludeAllocator::let_go`]).
+#[derive(Default)]
+pub(crate) struct PreludeAllocator(Option<ID3D12CommandAllocator>);
+
+impl PreludeAllocator {
+    /// The submission's allocator: the first call takes a free one and
+    /// resets it, or makes one.
+    fn get(&mut self, host: &Host) -> windows::core::Result<&ID3D12CommandAllocator> {
+        if self.0.is_none() {
+            let free = FREE_PRELUDE_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            // SAFETY: a free allocator is back among the free ones only once
+            // every submission that recorded on it has finished
+            // ([`FreedPreludeAllocator`]); a new one is plain creation.
+            let allocator = unsafe {
+                match free {
+                    Some(allocator) => {
+                        allocator.Reset()?;
+                        allocator
+                    }
+                    None => host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?,
+                }
+            };
+            self.0 = Some(allocator);
+        }
+        Ok(self.0.as_ref().expect("set above"))
+    }
+
+    /// Once the submission's lists are in: the allocator goes back among the
+    /// free ones after every submission running now has finished, as anything
+    /// [`retire`]d (the bury lag included). The submission has its number
+    /// already, so it counts among those.
+    fn let_go(self) {
+        if let Some(allocator) = self.0 {
+            retire(FreedPreludeAllocator(allocator));
+        }
+    }
+}
+
+/// A [`PreludeAllocator`]'s allocator on its way back: dropped by [`bury`]
+/// once its submission has finished, it goes among the free ones (up to
+/// [`PRELUDE_ALLOCATORS_KEPT`]).
+struct FreedPreludeAllocator(ID3D12CommandAllocator);
+
+impl Drop for FreedPreludeAllocator {
+    fn drop(&mut self) {
+        let mut free = FREE_PRELUDE_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner());
+        if free.len() < PRELUDE_ALLOCATORS_KEPT {
+            free.push(self.0.clone());
+        }
+    }
+}
+
 /// An upload a list's prelude records ([`HostList::uploads_left_out`]): the
 /// staging buffer, and the host copy it goes into.
 type Upload = (
@@ -1531,7 +1630,10 @@ type Upload = (
 /// it; lists that name no texture never have one, and every host list was
 /// made with one all the same: twice the host objects per list, for the
 /// title's 630 lists and for every list made anew.
-/// `VICTORY_LAZY_PRELUDE=0`: made with the list, as before.
+/// `VICTORY_LAZY_PRELUDE=0`: made with the list, as before; not where
+/// preludes share the submission's allocator ([`shared_preludes`]), whose
+/// preludes are made at the first submission that needs one, whatever it
+/// says (`VICTORY_SHARED_PRELUDES=0` lets it act again).
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
@@ -5123,6 +5225,29 @@ impl Host {
         list
     }
 
+    /// A closed list for a host list's prelude, made on the submission's
+    /// allocator ([`shared_preludes`]), with no allocator of its own.
+    fn make_shared_prelude(&self, on: &ID3D12CommandAllocator) -> Option<ListPrelude> {
+        // SAFETY: plain object creation; the list is closed at once, before
+        // another is opened on the allocator.
+        let made: windows::core::Result<ID3D12GraphicsCommandList> = unsafe {
+            (|| {
+                let list: ID3D12GraphicsCommandList =
+                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, on, None)?;
+                list.Close()?;
+                Ok(list)
+            })()
+        };
+        LISTS[1].fetch_add(1, Ordering::Relaxed);
+        match made {
+            Ok(list) => Some((None, list)),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host list for a prelude");
+                None
+            }
+        }
+    }
+
     /// An allocator and a closed list for a prelude.
     fn make_prelude(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
@@ -5160,8 +5285,10 @@ impl Host {
                 None,
             )?;
             let prelude = OnceLock::new();
-            if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+            // (A prelude on the submission's allocator is made at the first
+            // submission that needs one.)
+            if !lazy_prelude() && !shared_preludes() {
+                let _ = prelude.set(self.make_prelude().map(|(allocator, list)| (Some(allocator), list)));
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -6805,6 +6932,8 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        // The allocator this submission's preludes share, if they do.
+        let mut prelude_allocator = PreludeAllocator::default();
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
@@ -6812,7 +6941,7 @@ impl Host {
             // What the submission found changed of the textures the list
             // samples without its own upload goes into its prelude.
             let uploads = list.uploads_left_out(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = list.prelude(&uploads, &mut prelude_allocator) {
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -6827,6 +6956,9 @@ impl Host {
             ));
             lists.push(list.list.cast().ok());
         }
+        // Its preludes are recorded: the allocator is free again once this
+        // submission (numbered above) has finished.
+        prelude_allocator.let_go();
         batch.fill();
         stage.next("submit: the last refreshes");
         batch.flush();
@@ -7871,8 +8003,9 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. And it
     /// uploads the textures the list samples without its own upload that
     /// the submission found changed (`uploads`,
-    /// [`HostList::uploads_left_out`]).
-    fn prelude(&self, uploads: &[Upload]) -> Option<ID3D12CommandList> {
+    /// [`HostList::uploads_left_out`]). Where [`shared_preludes`], it is
+    /// recorded on the submission's allocator (`shared`).
+    fn prelude(&self, uploads: &[Upload], shared: &mut PreludeAllocator) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -7957,17 +8090,43 @@ impl HostList {
         if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
             return None;
         }
-        let Some((allocator, list)) = self
+        // Where preludes share the submission's allocator, that one (taken
+        // at the submission's first prelude); else the prelude's own.
+        let shared_on: Option<ID3D12CommandAllocator> = if shared_preludes() {
+            match host().map(|h| shared.get(h).cloned()) {
+                Some(Ok(allocator)) => Some(allocator),
+                Some(Err(e)) => fail(format_args!("no allocator for a submission's state preludes ({e})")),
+                None => fail(format_args!("no host list for a state prelude")),
+            }
+        } else {
+            None
+        };
+        let Some((own, list)) = self
             .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
+            .get_or_init(|| {
+                host().and_then(|h| match &shared_on {
+                    Some(on) => h.make_shared_prelude(on),
+                    None => h.make_prelude().map(|(allocator, list)| (Some(allocator), list)),
+                })
+            })
             .as_ref()
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        // (The switch is read once, so a prelude made on a submission's
+        // allocator is never recorded on its own one, which it has not.)
+        let Some(allocator) = shared_on.as_ref().or(own.as_ref()) else {
+            fail(format_args!("no allocator for a state prelude"));
+        };
         // SAFETY: the prelude is not executing (every submission is waited
-        // for); the textures are live.
+        // for); its own allocator, reset here, records nothing else, and the
+        // submission's is reset only once every submission that recorded on
+        // it has finished ([`PreludeAllocator`]), and records one list at a
+        // time: the submission's preludes, one after another on this thread,
+        // each closed before the next. The textures are live.
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
+            let reset = if shared_on.is_some() { Ok(()) } else { allocator.Reset() };
+            reset.and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !to_copy.is_empty() {
                     list.ResourceBarrier(&to_copy);
@@ -12955,6 +13114,28 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(super::bury_lag_default(true, true), 16);
     }
 
+    /// Where little RAM limits the budgets, a submission's preludes share
+    /// one allocator, unless `VICTORY_SHARED_PRELUDES=0`.
+    #[test]
+    fn little_ram_records_a_submissions_preludes_on_one_allocator() {
+        use std::ffi::OsStr;
+        assert!(super::shared_preludes_for(None, true));
+        assert!(super::shared_preludes_for(Some(OsStr::new("1")), true));
+        assert!(super::shared_preludes_for(Some(OsStr::new("")), true));
+        assert!(!super::shared_preludes_for(Some(OsStr::new("0")), true));
+        // `1` turns it on on a larger PC too.
+        assert!(super::shared_preludes_for(Some(OsStr::new("1")), false));
+    }
+
+    /// Elsewhere each prelude keeps an allocator of its own, as before.
+    #[test]
+    fn enough_ram_keeps_an_allocator_for_each_prelude() {
+        use std::ffi::OsStr;
+        assert!(!super::shared_preludes_for(None, false));
+        assert!(!super::shared_preludes_for(Some(OsStr::new("0")), false));
+        assert!(!super::shared_preludes_for(Some(OsStr::new("")), false));
+    }
+
     #[test]
     fn enough_ram_buries_lists_64_submissions_late() {
         assert_eq!(super::bury_lag_default(false, false), 64);
@@ -12971,6 +13152,98 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(spare_limit_for(true, true, true), SPARE_MOST);
         assert_eq!(spare_limit_for(false, false, false), SPARE_MOST);
         assert_eq!(spare_limit_for(false, true, true), SPARE_MOST);
+    }
+
+    /// What a host list costs in memory, for `ram-16gb.md` T5.3 and T5.4: the
+    /// process's private bytes and the PC's memory shared with the card for
+    /// 512 new lists (each with its allocator and prelude), then after each
+    /// records 1,800 calls (the mean of the largest recordings of the lists
+    /// alive in run 29's play: copies and barriers here, real draws are
+    /// larger), closes and resets, then after they go; then command
+    /// allocators alone, lists made one after another on one allocator, and
+    /// 512 preludes, each with its own allocator and all on one
+    /// ([`super::shared_preludes`]). A measurement, not a check (part 2 of
+    /// the 16 GB plan, L22); run alone with `cargo test --locked -p
+    /// victory-gpu --features diagnostics --lib -- --ignored --nocapture
+    /// what_a_host_list_costs`.
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    #[ignore = "measurement"]
+    fn what_a_host_list_costs() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV};
+        let Some(host) = super::host() else { return };
+        const LISTS: usize = 512;
+        const CALLS: usize = 1800;
+        let look = || (super::private_bytes(), host.video_memory().map_or(0, |m| m[3]));
+        let mb = |from: (u64, u64), to: (u64, u64)| {
+            let d = |a: u64, b: u64| (b as i64 - a as i64) as f64 / f64::from(1 << 20);
+            (d(from.0, to.0), d(from.1, to.1))
+        };
+        let (from, _) = host.shared_buffer(256).unwrap();
+        let (to, _) = host.shared_buffer(256).unwrap();
+        let barriers = [D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }];
+        let start = look();
+        let lists: Vec<super::HostList> = (0..LISTS).map(|_| host.new_list().unwrap()).collect();
+        let made = look();
+        for list in &lists {
+            for _ in 0..CALLS / 2 {
+                // SAFETY: an open list; two buffers of 256 bytes of ours, and
+                // a UAV barrier on no resource.
+                unsafe {
+                    list.list.CopyBufferRegion(&to, 0, &from, 0, 256);
+                    list.list.ResourceBarrier(&barriers);
+                }
+            }
+            list.close();
+        }
+        let recorded = look();
+        for list in &lists {
+            list.reset();
+        }
+        let reset = look();
+        drop(lists);
+        let gone = look();
+        let per = |(p, s): (f64, f64)| format!("{:.0} MB private, {:.0} MB shared ({:.0} KB and {:.0} KB a list)", p, s, p * 1024.0 / LISTS as f64, s * 1024.0 / LISTS as f64);
+        println!("{LISTS} host lists made: {}", per(mb(start, made)));
+        println!("then {CALLS} calls each, closed: {}", per(mb(made, recorded)));
+        println!("then reset: {}", per(mb(recorded, reset)));
+        println!("then gone: {}", per(mb(reset, gone)));
+        // The same split by object: command allocators alone, then lists
+        // made one after another on a single allocator (each closed before
+        // the next is made, as D3D12 asks).
+        use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList};
+        let start = look();
+        // SAFETY (all three): plain object creation, and closing lists of ours.
+        let allocators: Vec<ID3D12CommandAllocator> =
+            (0..LISTS).map(|_| unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap()).collect();
+        let made = look();
+        println!("{LISTS} command allocators alone: {}", per(mb(start, made)));
+        let one: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let start = look();
+        let lists: Vec<ID3D12GraphicsCommandList> = (0..LISTS)
+            .map(|_| unsafe {
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &one, None).unwrap();
+                list.Close().unwrap();
+                list
+            })
+            .collect();
+        let made = look();
+        println!("{LISTS} command lists on one allocator: {}", per(mb(start, made)));
+        drop((allocators, lists));
+        // Preludes, each with its own allocator, and all on one
+        // (`VICTORY_SHARED_PRELUDES`).
+        let start = look();
+        let own: Vec<_> = (0..LISTS).map(|_| host.make_prelude().unwrap()).collect();
+        let made = look();
+        println!("{LISTS} preludes, each its own allocator: {}", per(mb(start, made)));
+        let start = look();
+        let shared: Vec<_> = (0..LISTS).map(|_| host.make_shared_prelude(&one).unwrap()).collect();
+        let made = look();
+        println!("{LISTS} preludes on one allocator: {}", per(mb(start, made)));
+        drop((own, shared, one));
     }
 }
 

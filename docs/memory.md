@@ -303,7 +303,25 @@ about 10 s later; with 16, some 90–210, and the runs went on.
 `VICTORY_BURY_LAG=64` keeps the larger PC's lag. The lag guards against
 device losses (reads of memory given back while work in flight still names
 it), so a device loss on such a PC is worth a run with it. The spare scratch
-stays 1 GiB, as it guards against them too. Outside a run, `victory warm` starts at most 4 processes at once
+stays 1 GiB, as it guards against them too.
+The preludes of one submission (the lists that move textures to the states
+a host list starts with, and upload what it samples) are recorded on one
+command allocator, not each on its host list's own
+(`crates/victory-gpu/src/host.rs`, `shared_preludes`, `PreludeAllocator`).
+An allocator keeps the first block of commands it was given, about 1 MiB of
+the PC's memory shared with the card, for as long as it lives; a prelude on
+an allocator that has one takes 64 KB (part 2 of the plan, L22 and L24).
+94 % of the host lists made had a prelude (run 31: 8,610 for 9,200), and
+1,050–1,130 host lists were alive in play, so up to about 1 GB of that
+memory's budget of 7.5 GB went to the preludes' allocators. With
+`VICTORY_SHARED_PRELUDES` on, `VICTORY_LAZY_PRELUDE=0` does not make preludes
+with their lists: they are made at the first submission that needs one. The submission's
+allocator is taken from those whose submission has finished (at most 64 are
+kept), or made, and goes back to them once this submission has finished too,
+after the bury lag, as anything a submission lets go.
+`VICTORY_SHARED_PRELUDES=0` gives each prelude its own allocator again;
+`VICTORY_SHARED_PRELUDES=1` shares them on a larger PC too.
+Outside a run, `victory warm` starts at most 4 processes at once
 instead of two thirds of the logical cores; `--jobs` still sets any number
 (`apps/victory/src/warm.rs`).
 `VICTORY_RESIDENCY_LIMITED=0` keeps the budgets of a larger PC: use it for the
