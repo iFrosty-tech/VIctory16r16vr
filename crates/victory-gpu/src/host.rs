@@ -7654,6 +7654,7 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.list.closed();
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -7719,8 +7720,10 @@ impl HostList {
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
         }
-        // (The reset itself is no call of the next recording.)
+        // (The reset itself is no call of the next recording: the list is
+        // open again with nothing recorded.)
         let _ = self.list.take_calls();
+        self.list.opened();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -13175,6 +13178,38 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         assert_eq!(spare_limit_for(true, true, true), SPARE_MOST);
         assert_eq!(spare_limit_for(false, false, false), SPARE_MOST);
         assert_eq!(spare_limit_for(false, true, true), SPARE_MOST);
+    }
+
+    /// A host list is open with nothing recorded when made and when reset,
+    /// open and used after its first call, and not open once closed: the
+    /// memory line's counts of open lists (diagnostics builds,
+    /// [`super::rec::OPEN`]; part 2 of the 16 GB plan, T20.3).
+    #[cfg(feature = "diagnostics")]
+    #[test]
+    fn a_host_list_is_open_and_empty_until_its_first_call() {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        };
+        let Some(host) = super::host() else { return };
+        let barriers = [D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }];
+        let list = host.new_list().unwrap();
+        assert_eq!(list.list.open_state(), (true, true), "made");
+        // SAFETY: an open list, a UAV barrier on no resource.
+        unsafe { list.list.ResourceBarrier(&barriers) };
+        assert_eq!(list.list.open_state(), (true, false), "after a call");
+        list.close();
+        assert_eq!(list.list.open_state(), (false, false), "closed");
+        list.reset();
+        assert_eq!(list.list.open_state(), (true, true), "reset");
+        list.close();
+        assert_eq!(
+            list.list.open_state(),
+            (false, false),
+            "closed with nothing recorded"
+        );
     }
 
     /// What a host list costs in memory, for `ram-16gb.md` T5.3 and T5.4: the

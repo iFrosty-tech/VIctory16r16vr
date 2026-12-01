@@ -402,7 +402,7 @@ the highest value seen for the process figures.
 | `memory map (` | Committed bytes by kind and how much of each is in physical memory. |
 | `memory map, other private allocations by size` | The rest, grouped by allocation size: the sizes name their owners. |
 | `memory, what holds it: ` | Host lists, their scratch chunks and upload buffers, windows of title memory, our own allocations. |
-| `memory, host lists: ` | Host lists by where they are, the calls they record, and those the sweep destroyed (see below). |
+| `memory, host lists: ` | Host lists by where they are, the calls they record, those the sweep destroyed, and those open now with, of them, those with nothing recorded since they were opened: they size what host lists sharing allocators would give back (see below). |
 | `memory, window holders: ` | What keeps windows of title memory from the sweep that lets idle ones go. Clones of a window: the heap buffer pass, buried lists (settled flights not given back yet), lists of flights still in the line, the card's plans and steps, and elsewhere (lists being recorded or queued). References to its buffer: slots of the title's heap, our dynamic slots, lists in the line, other references (retired, per-thread views). Then a recent ask. A window may have several holders. "Free to go" is what the next sweep may let go (none with `VICTORY_SWEEP=0`); "held by the heap pass and the title's slots alone" is what nothing else holds. "Left out" names what was busy and not counted. A list lets its refreshes of windows go when it lands, so buried lists hold windows only through what their shaders write, their root views and their copies done on the card. |
 | `memory by category` | The summary by category (approximate and overlapping, not a sum). |
 | `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did; the process band's Floor shows as `high`, with High's budget; with `VICTORY_PACE_HEAP_PASS=1`, with `budget_mb=0`: no new copies in Floor). Such lines for many seconds in a row mean slots read as zeros that long. |
@@ -457,6 +457,16 @@ not say how big an allocator is. The `memory, host lists:` line shows:
   PC: the lists, the sum of their largest recordings (what their allocators
   kept), and the scratch they kept. All zero on a larger PC and with
   `VICTORY_SWEEP=0`.
+- **Open now**: the lists made or reset and not closed since (idle lists in
+  the pool are kept open), and of them those with nothing recorded since
+  they were opened (no call on the list yet; `crates/victory-gpu/src/host/rec.rs`,
+  `OPEN`). Each host list has an allocator of its own, which keeps its
+  first block of commands, about 1 MiB of the PC's memory shared with the
+  card, for as long as it lives. An allocator takes one open list at a
+  time, so lists that shared allocators would need one for each list open
+  at once, and none for those with nothing recorded if lists were opened at
+  their first call: the two figures size what sharing them would give back
+  (part 2 of the plan, L22 and L34).
 
 ## Comparing two runs
 
