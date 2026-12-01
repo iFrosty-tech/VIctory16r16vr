@@ -1575,7 +1575,10 @@ impl PreludeAllocator {
     /// resets it, or makes one.
     fn get(&mut self, host: &Host) -> windows::core::Result<&ID3D12CommandAllocator> {
         if self.0.is_none() {
-            let free = FREE_PRELUDE_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner()).pop();
+            let free = FREE_PRELUDE_ALLOCATORS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop();
             // SAFETY: a free allocator is back among the free ones only once
             // every submission that recorded on it has finished
             // ([`FreedPreludeAllocator`]); a new one is plain creation.
@@ -1585,7 +1588,9 @@ impl PreludeAllocator {
                         allocator.Reset()?;
                         allocator
                     }
-                    None => host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?,
+                    None => host
+                        .device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?,
                 }
             };
             self.0 = Some(allocator);
@@ -1611,7 +1616,9 @@ struct FreedPreludeAllocator(ID3D12CommandAllocator);
 
 impl Drop for FreedPreludeAllocator {
     fn drop(&mut self) {
-        let mut free = FREE_PRELUDE_ALLOCATORS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut free = FREE_PRELUDE_ALLOCATORS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if free.len() < PRELUDE_ALLOCATORS_KEPT {
             free.push(self.0.clone());
         }
@@ -5233,7 +5240,8 @@ impl Host {
         let made: windows::core::Result<ID3D12GraphicsCommandList> = unsafe {
             (|| {
                 let list: ID3D12GraphicsCommandList =
-                    self.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, on, None)?;
+                    self.device
+                        .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, on, None)?;
                 list.Close()?;
                 Ok(list)
             })()
@@ -5288,7 +5296,10 @@ impl Host {
             // (A prelude on the submission's allocator is made at the first
             // submission that needs one.)
             if !lazy_prelude() && !shared_preludes() {
-                let _ = prelude.set(self.make_prelude().map(|(allocator, list)| (Some(allocator), list)));
+                let _ = prelude.set(
+                    self.make_prelude()
+                        .map(|(allocator, list)| (Some(allocator), list)),
+                );
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -8005,7 +8016,11 @@ impl HostList {
     /// the submission found changed (`uploads`,
     /// [`HostList::uploads_left_out`]). Where [`shared_preludes`], it is
     /// recorded on the submission's allocator (`shared`).
-    fn prelude(&self, uploads: &[Upload], shared: &mut PreludeAllocator) -> Option<ID3D12CommandList> {
+    fn prelude(
+        &self,
+        uploads: &[Upload],
+        shared: &mut PreludeAllocator,
+    ) -> Option<ID3D12CommandList> {
         const COPY_DEST: u32 = 0x400;
         const COPY_SOURCE: u32 = 0x800;
         let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
@@ -8095,7 +8110,9 @@ impl HostList {
         let shared_on: Option<ID3D12CommandAllocator> = if shared_preludes() {
             match host().map(|h| shared.get(h).cloned()) {
                 Some(Ok(allocator)) => Some(allocator),
-                Some(Err(e)) => fail(format_args!("no allocator for a submission's state preludes ({e})")),
+                Some(Err(e)) => fail(format_args!(
+                    "no allocator for a submission's state preludes ({e})"
+                )),
                 None => fail(format_args!("no host list for a state prelude")),
             }
         } else {
@@ -8106,7 +8123,9 @@ impl HostList {
             .get_or_init(|| {
                 host().and_then(|h| match &shared_on {
                     Some(on) => h.make_shared_prelude(on),
-                    None => h.make_prelude().map(|(allocator, list)| (Some(allocator), list)),
+                    None => h
+                        .make_prelude()
+                        .map(|(allocator, list)| (Some(allocator), list)),
                 })
             })
             .as_ref()
@@ -8125,7 +8144,11 @@ impl HostList {
         // time: the submission's preludes, one after another on this thread,
         // each closed before the next. The textures are live.
         let recorded = unsafe {
-            let reset = if shared_on.is_some() { Ok(()) } else { allocator.Reset() };
+            let reset = if shared_on.is_some() {
+                Ok(())
+            } else {
+                allocator.Reset()
+            };
             reset.and_then(|()| {
                 list.Reset(allocator, None)?;
                 if !to_copy.is_empty() {
@@ -13170,11 +13193,18 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     #[test]
     #[ignore = "measurement"]
     fn what_a_host_list_costs() {
-        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        };
         let Some(host) = super::host() else { return };
         const LISTS: usize = 512;
         const CALLS: usize = 1800;
-        let look = || (super::private_bytes(), host.video_memory().map_or(0, |m| m[3]));
+        let look = || {
+            (
+                super::private_bytes(),
+                host.video_memory().map_or(0, |m| m[3]),
+            )
+        };
         let mb = |from: (u64, u64), to: (u64, u64)| {
             let d = |a: u64, b: u64| (b as i64 - a as i64) as f64 / f64::from(1 << 20);
             (d(from.0, to.0), d(from.1, to.1))
@@ -13206,44 +13236,81 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
         let reset = look();
         drop(lists);
         let gone = look();
-        let per = |(p, s): (f64, f64)| format!("{:.0} MB private, {:.0} MB shared ({:.0} KB and {:.0} KB a list)", p, s, p * 1024.0 / LISTS as f64, s * 1024.0 / LISTS as f64);
+        let per = |(p, s): (f64, f64)| {
+            format!(
+                "{:.0} MB private, {:.0} MB shared ({:.0} KB and {:.0} KB a list)",
+                p,
+                s,
+                p * 1024.0 / LISTS as f64,
+                s * 1024.0 / LISTS as f64
+            )
+        };
         println!("{LISTS} host lists made: {}", per(mb(start, made)));
-        println!("then {CALLS} calls each, closed: {}", per(mb(made, recorded)));
+        println!(
+            "then {CALLS} calls each, closed: {}",
+            per(mb(made, recorded))
+        );
         println!("then reset: {}", per(mb(recorded, reset)));
         println!("then gone: {}", per(mb(reset, gone)));
         // The same split by object: command allocators alone, then lists
         // made one after another on a single allocator (each closed before
         // the next is made, as D3D12 asks).
-        use windows::Win32::Graphics::Direct3D12::{D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList};
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_COMMAND_LIST_TYPE_DIRECT, ID3D12CommandAllocator, ID3D12GraphicsCommandList,
+        };
         let start = look();
         // SAFETY (all three): plain object creation, and closing lists of ours.
-        let allocators: Vec<ID3D12CommandAllocator> =
-            (0..LISTS).map(|_| unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap()).collect();
+        let allocators: Vec<ID3D12CommandAllocator> = (0..LISTS)
+            .map(|_| {
+                unsafe {
+                    host.device
+                        .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+                }
+                .unwrap()
+            })
+            .collect();
         let made = look();
         println!("{LISTS} command allocators alone: {}", per(mb(start, made)));
-        let one: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT) }.unwrap();
+        let one: ID3D12CommandAllocator = unsafe {
+            host.device
+                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)
+        }
+        .unwrap();
         let start = look();
         let lists: Vec<ID3D12GraphicsCommandList> = (0..LISTS)
             .map(|_| unsafe {
-                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &one, None).unwrap();
+                let list: ID3D12GraphicsCommandList = host
+                    .device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &one, None)
+                    .unwrap();
                 list.Close().unwrap();
                 list
             })
             .collect();
         let made = look();
-        println!("{LISTS} command lists on one allocator: {}", per(mb(start, made)));
+        println!(
+            "{LISTS} command lists on one allocator: {}",
+            per(mb(start, made))
+        );
         drop((allocators, lists));
         // Preludes, each with its own allocator, and all on one
         // (`VICTORY_SHARED_PRELUDES`).
         let start = look();
         let own: Vec<_> = (0..LISTS).map(|_| host.make_prelude().unwrap()).collect();
         let made = look();
-        println!("{LISTS} preludes, each its own allocator: {}", per(mb(start, made)));
+        println!(
+            "{LISTS} preludes, each its own allocator: {}",
+            per(mb(start, made))
+        );
         let start = look();
-        let shared: Vec<_> = (0..LISTS).map(|_| host.make_shared_prelude(&one).unwrap()).collect();
+        let shared: Vec<_> = (0..LISTS)
+            .map(|_| host.make_shared_prelude(&one).unwrap())
+            .collect();
         let made = look();
-        println!("{LISTS} preludes on one allocator: {}", per(mb(start, made)));
+        println!(
+            "{LISTS} preludes on one allocator: {}",
+            per(mb(start, made))
+        );
         drop((own, shared, one));
     }
 }
-
