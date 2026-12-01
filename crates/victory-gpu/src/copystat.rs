@@ -855,10 +855,11 @@ fn log_memory_map() {
 /// since the start (`swept`, `crate::list::SWEPT`): how many, the sum of
 /// their most calls, and the bytes of scratch they kept; then the lists
 /// open now and, of them, those with nothing recorded since they were
-/// opened (`open`, `crate::host::rec::OPEN`); with
-/// `VICTORY_SHARED_ALLOCATORS=1`, the allocators the host lists share
-/// (`shared`, `crate::host::shared_allocator_counts`): alive, open,
-/// filling, full and free.
+/// opened (`open`, `crate::host::rec::OPEN`); where host lists share
+/// allocators (by default where little RAM limits the budgets,
+/// `VICTORY_SHARED_ALLOCATORS`), those allocators (`shared`,
+/// `crate::host::shared_allocator_counts`): alive, open, filling, full and
+/// free.
 fn host_lists_text(
     at: &[u64],
     calls: u64,
@@ -872,7 +873,7 @@ fn host_lists_text(
     let [open, empty] = open;
     let shared = shared.map_or(String::new(), |[alive, open, filling, full, free]| {
         format!(
-            "; allocators the host lists share (VICTORY_SHARED_ALLOCATORS=1): {alive} alive: \
+            "; allocators the host lists share: {alive} alive: \
              {open} with a list open, {filling} filling (they take the next list), {full} full \
              (they wait for their lists to be let go), {free} free"
         )
@@ -932,8 +933,8 @@ mod host_lists_tests {
         );
     }
 
-    /// With `VICTORY_SHARED_ALLOCATORS=1` the line ends with the shared
-    /// allocators: alive, then how many are open, filling, full and free.
+    /// Where host lists share allocators the line ends with them: alive,
+    /// then how many are open, filling, full and free.
     #[test]
     fn the_host_list_line_names_the_shared_allocators_when_they_are_on() {
         let text = super::host_lists_text(
@@ -947,9 +948,8 @@ mod host_lists_tests {
         assert!(
             text.ends_with(
                 "of them 8 with nothing recorded since they were opened; allocators the host \
-                 lists share (VICTORY_SHARED_ALLOCATORS=1): 10 alive: 4 with a list open, 3 \
-                 filling (they take the next list), 2 full (they wait for their lists to be \
-                 let go), 1 free"
+                 lists share: 10 alive: 4 with a list open, 3 filling (they take the next \
+                 list), 2 full (they wait for their lists to be let go), 1 free"
             ),
             "{text}"
         );

@@ -870,8 +870,15 @@ impl Host {
     fn own_list(&self) -> Option<Own> {
         let pooled = POOL.lock().unwrap_or_else(|e| e.into_inner()).pop();
         if let Some(own) = pooled {
-            own.list.reset();
-            return Some(own);
+            if own.list.try_reset().is_ok() {
+                return Some(own);
+            }
+            // On shared allocators with none to open on (making one fails
+            // when the PC is out of memory): left closed, holding none, it
+            // goes back for a later try, and these steps are not done on
+            // the card.
+            POOL.lock().unwrap_or_else(|e| e.into_inner()).push(own);
+            return None;
         }
         let between = self.uav_buffer(BETWEEN)?;
         name(&between, || "copies of title memory on the card".into());
