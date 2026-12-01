@@ -230,8 +230,9 @@ unsafe impl Send for Idle {}
 /// frame in gameplay, each two command allocators and two lists, and for
 /// four in ten a budget and an argument buffer (run 61: "104 host lists
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
-/// With shared allocators (`VICTORY_SHARED_ALLOCATORS=1`) they wait
-/// cleared and closed, holding none, and are opened when taken.
+/// With shared allocators (by default where little RAM limits the
+/// budgets, `VICTORY_SHARED_ALLOCATORS`) they wait cleared and closed,
+/// holding none, and are opened when taken.
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
@@ -260,7 +261,9 @@ fn pools_for(asked: Option<&std::ffi::OsStr>) -> bool {
 
 /// A host list open for recording: one that has run, as a title's list is
 /// after its reset, or a new one. One that waited closed on shared
-/// allocators ([`recycle`]) is opened here.
+/// allocators ([`recycle`]) is opened here; with none to open on (making
+/// one fails when the PC is out of memory) it goes, and there is no host
+/// list, as when a new one cannot be made.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
@@ -273,8 +276,14 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => {
-            if list.shares() {
-                list.open();
+            if list.shares()
+                && let Err(e) = list.open()
+            {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(error = %e, "no shared allocator to open a host list from the pool on: none is taken")
+                });
+                return None;
             }
             list.is(crate::host::Where::Elsewhere);
             Some(list)
@@ -364,7 +373,7 @@ pub(crate) static SWEPT: [std::sync::atomic::AtomicU64; 3] =
 /// the budgets ([`stale_idle`]), and says how many. Each came through
 /// [`recycle`]: its last submission has run, or it was never sent
 /// ([`let_go_unsent`]), and it was reset there (cleared and left closed
-/// with `VICTORY_SHARED_ALLOCATORS=1`).
+/// where host lists share allocators).
 #[cfg(windows)]
 pub(crate) fn let_go_idle(now: u64) -> usize {
     use std::sync::atomic::Ordering::Relaxed;
@@ -895,26 +904,48 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         if takes_at_reset(list.host.is_some(), crate::residency::limited_host_ram()) {
             list.host = parked_list();
             if list.host.is_none() && crate::host::host().is_some() {
-                // shortcut: the list records nothing until its next reset
-                // (its commands are left out, its waits stand nowhere, its
-                // bottom-of-pipe writes are done at once). Making a host list
-                // fails when the PC is out of memory.
-                static ONCE: std::sync::Once = std::sync::Once::new();
-                ONCE.call_once(|| {
-                    tracing::warn!("no host list for a list at its reset: what it records until its next reset is left out")
-                });
+                no_host_list_at_reset();
             }
         }
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
+    {
+        let mut opened = Ok(());
+        with_state(this, |host, state| {
+            opened = host.try_reset();
+            state.reset(pipeline);
+        });
+        if let Err(e) = opened {
+            // On shared allocators with none to open on: the host list
+            // goes, left closed holding none, as one not made at all.
+            // SAFETY: the title passes one of our lists, and neither
+            // records into it nor submits it during its reset.
+            let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+            drop(list.host.take());
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(error = %e, "no shared allocator for a list at its reset: what it records is left out")
+            });
+        }
+    }
     crate::pipeline::bound(pipeline);
     #[cfg(not(windows))]
     let _ = this;
     S_OK
+}
+
+/// A title list has no host list from its reset (making one fails when
+/// the PC is out of memory). A shortcut: the list records
+/// nothing until its next reset (its commands are left out, its waits
+/// stand nowhere, its bottom-of-pipe writes are done at once).
+#[cfg(windows)]
+fn no_host_list_at_reset() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::warn!(
+            "no host list for a list at its reset: what it records until its next reset is left out"
+        )
+    });
 }
 
 /// A resource barrier as titles pass it: type, flags, then a resource and

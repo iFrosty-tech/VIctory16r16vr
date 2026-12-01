@@ -855,10 +855,25 @@ fn log_memory_map() {
 /// since the start (`swept`, `crate::list::SWEPT`): how many, the sum of
 /// their most calls, and the bytes of scratch they kept; then the lists
 /// open now and, of them, those with nothing recorded since they were
-/// opened (`open`, `crate::host::rec::OPEN`); with
-/// `VICTORY_SHARED_ALLOCATORS=1`, the allocators the host lists share
-/// (`shared`, `crate::host::shared_allocator_counts`): alive, open,
-/// filling, full and free.
+/// opened (`open`, `crate::host::rec::OPEN`); where host lists share
+/// allocators (by default where little RAM limits the budgets,
+/// `VICTORY_SHARED_ALLOCATORS`), those allocators (`shared`,
+/// `crate::host::shared_allocator_counts`): alive, open, filling, full and
+/// free.
+/// The end of the `memory, more:` line: committed resources whose memory
+/// from the title's allocator was zeroed on the CPU since the start
+/// (`crate::resource::ZEROED`): how many and their MB in heaps for the GPU
+/// alone, then in the others.
+fn zeroed_text(zeroed: [u64; 4]) -> String {
+    let [gpu, gpu_bytes, others, others_bytes] = zeroed;
+    format!(
+        "; committed resources zeroed on the CPU since the start: {gpu} in heaps for the GPU \
+         alone {} MB, {others} in others {} MB",
+        gpu_bytes >> 20,
+        others_bytes >> 20
+    )
+}
+
 fn host_lists_text(
     at: &[u64],
     calls: u64,
@@ -872,7 +887,7 @@ fn host_lists_text(
     let [open, empty] = open;
     let shared = shared.map_or(String::new(), |[alive, open, filling, full, free]| {
         format!(
-            "; allocators the host lists share (VICTORY_SHARED_ALLOCATORS=1): {alive} alive: \
+            "; allocators the host lists share: {alive} alive: \
              {open} with a list open, {filling} filling (they take the next list), {full} full \
              (they wait for their lists to be let go), {free} free"
         )
@@ -932,8 +947,20 @@ mod host_lists_tests {
         );
     }
 
-    /// With `VICTORY_SHARED_ALLOCATORS=1` the line ends with the shared
-    /// allocators: alive, then how many are open, filling, full and free.
+    /// The `memory, more:` line ends with the committed resources zeroed on
+    /// the CPU: how many and their MB in heaps for the GPU alone, then in
+    /// the others.
+    #[test]
+    fn the_more_line_names_the_committed_resources_zeroed_on_the_cpu() {
+        assert_eq!(
+            super::zeroed_text([12, 300 << 20, 5, 7 << 20]),
+            "; committed resources zeroed on the CPU since the start: 12 in heaps for the GPU \
+             alone 300 MB, 5 in others 7 MB"
+        );
+    }
+
+    /// Where host lists share allocators the line ends with them: alive,
+    /// then how many are open, filling, full and free.
     #[test]
     fn the_host_list_line_names_the_shared_allocators_when_they_are_on() {
         let text = super::host_lists_text(
@@ -947,9 +974,8 @@ mod host_lists_tests {
         assert!(
             text.ends_with(
                 "of them 8 with nothing recorded since they were opened; allocators the host \
-                 lists share (VICTORY_SHARED_ALLOCATORS=1): 10 alive: 4 with a list open, 3 \
-                 filling (they take the next list), 2 full (they wait for their lists to be \
-                 let go), 1 free"
+                 lists share: 10 alive: 4 with a list open, 3 filling (they take the next \
+                 list), 2 full (they wait for their lists to be let go), 1 free"
             ),
             "{text}"
         );
@@ -1221,7 +1247,7 @@ fn log_memory() {
          lists were made; twins of depth textures: {:.0} MB; host copies of \
          placed textures whose title memory is not mapped any more (estimate): {:.0} MB, of \
          them still shown by a descriptor slot {:.0} MB; the pipeline library's mapped file \
-         let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}",
+         let go from memory so far: {:.0} MB; our own blocks of 32 MB and more, in MB: {}{}",
         views[6],
         views[7],
         views[3],
@@ -1235,6 +1261,7 @@ fn log_memory() {
         mb(census[9]),
         mb(kept[6]),
         big_blocks(),
+        zeroed_text(crate::resource::ZEROED.each_ref().map(|z| z.load(Relaxed))),
     );
     // Round 3: whether windows hold the same memory more than once (they
     // can, once they are cut finer than 4 MiB), and how many host lists
