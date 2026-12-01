@@ -230,6 +230,8 @@ unsafe impl Send for Idle {}
 /// frame in gameplay, each two command allocators and two lists, and for
 /// four in ten a budget and an argument buffer (run 61: "104 host lists
 /// made 21.2 ms" a frame, and the graphics kernel's time to free them).
+/// With shared allocators (`VICTORY_SHARED_ALLOCATORS=1`) they wait
+/// cleared and closed, holding none, and are opened when taken.
 #[cfg(windows)]
 static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::new(), 0));
 
@@ -257,7 +259,8 @@ fn pools_for(asked: Option<&std::ffi::OsStr>) -> bool {
 }
 
 /// A host list open for recording: one that has run, as a title's list is
-/// after its reset, or a new one.
+/// after its reset, or a new one. One that waited closed on shared
+/// allocators ([`recycle`]) is opened here.
 #[cfg(windows)]
 fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
@@ -270,6 +273,9 @@ fn fresh_list() -> Option<crate::host::HostList> {
     };
     match idle {
         Some(Idle(list, _, _)) => {
+            if list.shares() {
+                list.open();
+            }
             list.is(crate::host::Where::Elsewhere);
             Some(list)
         }
@@ -294,8 +300,14 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             continue;
         }
         // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // goes, its allocators stay. On shared allocators it is not opened
+        // again: an open list holds its allocator, so it waits closed
+        // until [`fresh_list`] takes it.
+        if host.shares() {
+            host.clear();
+        } else {
+            host.reset();
+        }
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {

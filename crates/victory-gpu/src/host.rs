@@ -1455,9 +1455,16 @@ mod tests {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
-/// A host command list and its allocator, always used together.
+/// A host command list and its allocator, always used together, or the
+/// allocators it shares with other host lists in turn
+/// ([`shared_allocators`]).
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    /// Its own allocator; none where host lists share allocators.
+    allocator: Option<ID3D12CommandAllocator>,
+    /// Where host lists share allocators: the one its recording is on,
+    /// kept until the list is reset to record again or dropped
+    /// ([`SharedAllocators`]); none while it is cleared and closed.
+    shared: Mutex<Option<SharedRecording>>,
     /// With barriers held and joined (`rec`).
     pub(crate) list: rec::Rec,
     /// Work for submission time, in recorded order.
@@ -1514,6 +1521,15 @@ pub(crate) struct HostList {
     /// and at the end, and where they are read back.
     #[cfg(feature = "diagnostics")]
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
+}
+
+impl Drop for HostList {
+    /// With shared allocators its recording goes with it. A host list is
+    /// dropped once its last submission has finished, as for a reset, or
+    /// never sent: what it had of its own allocator went with it there.
+    fn drop(&mut self) {
+        self.let_go_recording();
+    }
 }
 
 /// A list's prelude: an allocator and a closed list.
@@ -1622,6 +1638,548 @@ impl Drop for FreedPreludeAllocator {
         if free.len() < PRELUDE_ALLOCATORS_KEPT {
             free.push(self.0.clone());
         }
+    }
+}
+
+/// Whether host lists record on allocators they share in turn
+/// ([`SharedAllocators`]) rather than each on its own:
+/// [`shared_allocators_for`] by `VICTORY_SHARED_ALLOCATORS`, read once.
+fn shared_allocators() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        shared_allocators_for(std::env::var_os("VICTORY_SHARED_ALLOCATORS").as_deref())
+    })
+}
+
+/// On only at `1`, on any PC, until an A/B run shows it holds (part 2 of
+/// the 16 GB plan, T20.3). Each host list has an allocator of its own,
+/// which keeps the first block of commands it was given, about 1 MiB of
+/// the PC's memory shared with the card, for as long as it lives (L22):
+/// 1,100–1,140 host lists were alive in play, about 1.1 GB of a 7.5 GB
+/// budget, while only the 80–170 idle in the pool and 0–8 recording were
+/// open (run 40, L36). An allocator takes one open list at a time, so
+/// lists that take allocators in turn, with idle ones kept closed, need
+/// far fewer of them.
+fn shared_allocators_for(asked: Option<&std::ffi::OsStr>) -> bool {
+    asked.is_some_and(|v| v == "1")
+}
+
+/// The most lists opened on a shared allocator between two of its resets:
+/// then it takes no more until every list recorded on it is let go. An
+/// allocator keeps what all its lists recorded until it is reset, so one
+/// list kept long pins that much; a larger number makes fewer allocators,
+/// each with a first block of about 1 MiB.
+const SHARED_ROTATION: u32 = 16;
+
+/// The most shared allocators kept free ([`SharedAllocators`]); more are
+/// let go. Each keeps what its lists recorded between two resets.
+const SHARED_KEPT: usize = 16;
+
+/// The bookkeeping of the allocators host lists share
+/// ([`shared_allocators`]), by slot, apart from the device (tests use
+/// numbers for allocators). An allocator is
+/// - open: a list records on it, never more than one (as D3D12 asks);
+/// - filling: no list open, fewer than [`SHARED_ROTATION`] opened since its
+///   reset, recordings kept: it takes the next list as it is;
+/// - full: no list open, [`SHARED_ROTATION`] opened since its reset: it
+///   takes none until its recordings are let go;
+/// - free: no list open and no recording kept: it is reset when taken.
+///
+/// A closed recording is kept until its host list is reset to record again
+/// or dropped, each only after the list's last submission has finished
+/// ([`HostList::reset`]), so an allocator is reset only once no list
+/// recorded on it may still run.
+struct SharedAllocators<T> {
+    slots: Vec<Option<SharedSlot<T>>>,
+    /// Slots filling, the one closed last at the end (taken first).
+    filling: Vec<usize>,
+    /// Slots free, the one freed last at the end (taken first).
+    free: Vec<usize>,
+}
+
+struct SharedSlot<T> {
+    allocator: T,
+    /// A list is open on it.
+    open: bool,
+    /// Lists opened on it since its last reset.
+    opened: u32,
+    /// Closed recordings on it not let go yet.
+    kept: u32,
+}
+
+/// What [`SharedAllocators::take`] gives a list to open on, marked open.
+#[derive(Debug, PartialEq)]
+enum SharedTake<T> {
+    /// A filling allocator and its slot: the list opens on it as it is.
+    Filling(usize, T),
+    /// A free allocator and its slot: reset first, by the taker alone.
+    Free(usize, T),
+    /// None to take: the taker makes one and [`SharedAllocators::add`]s it.
+    New,
+}
+
+impl<T: Clone> SharedAllocators<T> {
+    const fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            filling: Vec::new(),
+            free: Vec::new(),
+        }
+    }
+
+    fn slot(&mut self, slot: usize) -> Option<&mut SharedSlot<T>> {
+        let found = self.slots.get_mut(slot).and_then(Option::as_mut);
+        debug_assert!(
+            found.is_some(),
+            "shared allocator slot {slot} is not in use"
+        );
+        found
+    }
+
+    /// An allocator for a list about to be opened: filling, or free, or none.
+    fn take(&mut self) -> SharedTake<T> {
+        if let Some(slot) = self.filling.pop()
+            && let Some(s) = self.slot(slot)
+        {
+            s.open = true;
+            s.opened += 1;
+            return SharedTake::Filling(slot, s.allocator.clone());
+        }
+        if let Some(slot) = self.free.pop()
+            && let Some(s) = self.slot(slot)
+        {
+            s.open = true;
+            s.opened = 1;
+            return SharedTake::Free(slot, s.allocator.clone());
+        }
+        SharedTake::New
+    }
+
+    /// A new allocator with a list about to be opened on it: its slot.
+    fn add(&mut self, allocator: T) -> usize {
+        let slot = Some(SharedSlot {
+            allocator,
+            open: true,
+            opened: 1,
+            kept: 0,
+        });
+        match self.slots.iter().position(Option::is_none) {
+            Some(i) => {
+                self.slots[i] = slot;
+                i
+            }
+            None => {
+                self.slots.push(slot);
+                self.slots.len() - 1
+            }
+        }
+    }
+
+    /// The list open on `slot` was closed: its recording is kept, and the
+    /// allocator takes the next list unless it is full.
+    fn closed(&mut self, slot: usize) {
+        let Some(s) = self.slot(slot) else { return };
+        debug_assert!(s.open, "a shared allocator closed with no list open on it");
+        s.open = false;
+        s.kept += 1;
+        if s.opened < SHARED_ROTATION {
+            self.filling.push(slot);
+        }
+    }
+
+    /// A list on `slot` let go of its recording: a closed one (`open`
+    /// false) when the host list is reset to record again or dropped, an
+    /// open one when it is dropped or reset while open (what it recorded
+    /// never runs). With no list open on it and no recording kept the
+    /// allocator is free, or given back to be dropped outside the lock if
+    /// [`SHARED_KEPT`] are free already.
+    fn let_go(&mut self, slot: usize, open: bool) -> Option<T> {
+        let s = self.slot(slot)?;
+        if open {
+            debug_assert!(
+                s.open,
+                "an open list let go of a shared allocator with none open"
+            );
+            s.open = false;
+        } else {
+            debug_assert!(
+                s.kept > 0,
+                "a recording let go of a shared allocator that kept none"
+            );
+            s.kept = s.kept.saturating_sub(1);
+        }
+        if s.open {
+            return None;
+        }
+        if s.kept > 0 {
+            if open && s.opened < SHARED_ROTATION {
+                self.filling.push(slot);
+            }
+            return None;
+        }
+        self.filling.retain(|&f| f != slot);
+        if self.free.len() < SHARED_KEPT {
+            self.free.push(slot);
+            return None;
+        }
+        self.slots[slot].take().map(|s| s.allocator)
+    }
+
+    /// Alive, open, filling, full, free.
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn counts(&self) -> [u64; 5] {
+        let alive = self.slots.iter().flatten().count() as u64;
+        let open = self.slots.iter().flatten().filter(|s| s.open).count() as u64;
+        let (filling, free) = (self.filling.len() as u64, self.free.len() as u64);
+        [alive, open, filling, alive - open - filling - free, free]
+    }
+}
+
+/// The allocators host lists share ([`shared_allocators`]). A leaf lock:
+/// nothing else is locked under it, and allocators are reset, made and
+/// dropped outside it.
+static SHARED: Mutex<SharedAllocators<ID3D12CommandAllocator>> =
+    Mutex::new(SharedAllocators::new());
+
+fn shared_pool() -> std::sync::MutexGuard<'static, SharedAllocators<ID3D12CommandAllocator>> {
+    SHARED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A host list's recording on a shared allocator: the allocator's slot
+/// ([`SharedAllocators`], which keeps the allocator while a recording names
+/// it), and whether the list is open on it.
+struct SharedRecording {
+    slot: usize,
+    open: bool,
+}
+
+/// A shared allocator for a list about to be opened on it, marked open,
+/// and its slot: one filling, or a free one reset here, or a new one made
+/// on `host`'s device.
+fn take_shared_allocator(
+    host: Option<&Host>,
+) -> windows::core::Result<(usize, ID3D12CommandAllocator)> {
+    let taken = shared_pool().take();
+    match taken {
+        SharedTake::Filling(slot, allocator) => Ok((slot, allocator)),
+        SharedTake::Free(slot, allocator) => {
+            // SAFETY: no list is open on it and every recording on it was
+            // let go, each after its list's last submission had finished
+            // ([`HostList::reset`]); marked open, it is in no set another
+            // thread takes from, so nobody opens a list on it meanwhile.
+            match unsafe { allocator.Reset() } {
+                Ok(()) => Ok((slot, allocator)),
+                Err(e) => {
+                    let_go_shared(slot, true);
+                    Err(e)
+                }
+            }
+        }
+        SharedTake::New => {
+            let host = host.ok_or_else(|| {
+                windows::core::Error::from_hresult(windows::Win32::Foundation::E_FAIL)
+            })?;
+            // SAFETY: plain object creation.
+            let allocator: ID3D12CommandAllocator = unsafe {
+                host.device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?
+            };
+            let slot = shared_pool().add(allocator.clone());
+            Ok((slot, allocator))
+        }
+    }
+}
+
+/// [`SharedAllocators::let_go`]; an allocator given back goes outside the
+/// lock.
+fn let_go_shared(slot: usize, open: bool) {
+    let gone = shared_pool().let_go(slot, open);
+    drop(gone);
+}
+
+/// The shared allocators alive, open, filling, full and free, with
+/// `VICTORY_SHARED_ALLOCATORS=1` (the memory line).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn shared_allocator_counts() -> Option<[u64; 5]> {
+    shared_allocators().then(|| shared_pool().counts())
+}
+
+#[cfg(test)]
+mod shared_allocators_tests {
+    use super::{
+        SHARED_KEPT, SHARED_ROTATION, SharedAllocators, SharedTake, shared_allocators_for,
+    };
+    use std::ffi::OsStr;
+
+    /// `VICTORY_SHARED_ALLOCATORS` turns sharing on only at `1`, on any PC.
+    #[test]
+    fn host_lists_share_allocators_only_when_set_to_1() {
+        assert!(shared_allocators_for(Some(OsStr::new("1"))));
+        assert!(!shared_allocators_for(Some(OsStr::new("2"))));
+        assert!(!shared_allocators_for(Some(OsStr::new(""))));
+    }
+
+    /// Unset or `0`, each host list keeps an allocator of its own, as
+    /// before.
+    #[test]
+    fn without_the_switch_each_host_list_keeps_its_own_allocator() {
+        assert!(!shared_allocators_for(None));
+        assert!(!shared_allocators_for(Some(OsStr::new("0"))));
+    }
+
+    /// One list open on an allocator at a time: a list opened meanwhile
+    /// takes another, and the first allocator takes the next list once its
+    /// list is closed. Counts: alive, open, filling, full, free.
+    #[test]
+    fn a_shared_allocator_takes_one_open_list_at_a_time() {
+        let mut pool = SharedAllocators::new();
+        assert_eq!(pool.take(), SharedTake::New);
+        let a = pool.add("a");
+        assert_eq!(pool.take(), SharedTake::New, "a list is open on the first");
+        let b = pool.add("b");
+        assert_ne!(a, b);
+        assert_eq!(pool.counts(), [2, 2, 0, 0, 0]);
+        pool.closed(a);
+        assert_eq!(pool.counts(), [2, 1, 1, 0, 0]);
+        assert_eq!(pool.take(), SharedTake::Filling(a, "a"));
+        assert_eq!(pool.take(), SharedTake::New, "both are open");
+        assert_eq!(pool.counts(), [2, 2, 0, 0, 0]);
+    }
+
+    /// An allocator is free (reset when taken) only once no list is open
+    /// on it and every recording on it was let go.
+    #[test]
+    fn a_shared_allocator_is_free_only_once_every_recording_on_it_is_let_go() {
+        let mut pool = SharedAllocators::new();
+        let a = pool.add("a");
+        pool.closed(a);
+        assert_eq!(pool.take(), SharedTake::Filling(a, "a"));
+        // The first list lets go of its recording while the second records.
+        assert_eq!(pool.let_go(a, false), None);
+        assert_eq!(pool.counts(), [1, 1, 0, 0, 0]);
+        pool.closed(a);
+        assert_eq!(pool.counts(), [1, 0, 1, 0, 0]);
+        assert_eq!(pool.let_go(a, false), None);
+        assert_eq!(pool.counts(), [1, 0, 0, 0, 1]);
+        assert_eq!(pool.take(), SharedTake::Free(a, "a"));
+        assert_eq!(pool.counts(), [1, 1, 0, 0, 0]);
+    }
+
+    /// After [`SHARED_ROTATION`] lists an allocator takes no more until
+    /// every recording on it is let go; then it is free, and fills again
+    /// from its reset.
+    #[test]
+    fn a_full_shared_allocator_takes_no_list_until_it_is_free() {
+        let mut pool = SharedAllocators::new();
+        let a = pool.add("a");
+        pool.closed(a);
+        for _ in 1..SHARED_ROTATION {
+            assert_eq!(pool.take(), SharedTake::Filling(a, "a"));
+            pool.closed(a);
+        }
+        assert_eq!(pool.counts(), [1, 0, 0, 1, 0]);
+        assert_eq!(pool.take(), SharedTake::New, "full");
+        for _ in 1..SHARED_ROTATION {
+            assert_eq!(pool.let_go(a, false), None);
+        }
+        assert_eq!(pool.counts(), [1, 0, 0, 1, 0], "one recording kept");
+        assert_eq!(pool.let_go(a, false), None);
+        assert_eq!(pool.counts(), [1, 0, 0, 0, 1]);
+        assert_eq!(pool.take(), SharedTake::Free(a, "a"));
+        pool.closed(a);
+        assert_eq!(
+            pool.take(),
+            SharedTake::Filling(a, "a"),
+            "counted from its reset"
+        );
+    }
+
+    /// A list let go while open (dropped, or reset while open: what it
+    /// recorded never runs) gives its allocator back: free without other
+    /// recordings on it, filling with some.
+    #[test]
+    fn a_list_let_go_while_open_gives_its_allocator_back() {
+        let mut pool = SharedAllocators::new();
+        let a = pool.add("a");
+        assert_eq!(pool.let_go(a, true), None);
+        assert_eq!(pool.counts(), [1, 0, 0, 0, 1]);
+        assert_eq!(pool.take(), SharedTake::Free(a, "a"));
+        pool.closed(a);
+        assert_eq!(pool.take(), SharedTake::Filling(a, "a"));
+        assert_eq!(pool.let_go(a, true), None);
+        assert_eq!(pool.counts(), [1, 0, 1, 0, 0]);
+        assert_eq!(pool.take(), SharedTake::Filling(a, "a"));
+    }
+
+    /// At most [`SHARED_KEPT`] allocators are kept free: one more is given
+    /// back to be dropped, and its slot is used again.
+    #[test]
+    fn free_shared_allocators_are_kept_up_to_a_limit() {
+        let mut pool = SharedAllocators::new();
+        let slots: Vec<usize> = (0..=SHARED_KEPT)
+            .map(|i| {
+                assert_eq!(pool.take(), SharedTake::New);
+                pool.add(i)
+            })
+            .collect();
+        for &slot in &slots {
+            pool.closed(slot);
+        }
+        for &slot in &slots[..SHARED_KEPT] {
+            assert_eq!(pool.let_go(slot, false), None);
+        }
+        assert_eq!(pool.let_go(slots[SHARED_KEPT], false), Some(SHARED_KEPT));
+        let kept = SHARED_KEPT as u64;
+        assert_eq!(pool.counts(), [kept, 0, 0, 0, kept]);
+        assert_eq!(pool.add(99), slots[SHARED_KEPT]);
+    }
+
+    /// A UAV barrier on no resource, recorded on `list`.
+    fn record(list: &super::HostList) {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        };
+        let barriers = [D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            ..Default::default()
+        }];
+        // SAFETY: an open list, a UAV barrier on no resource.
+        unsafe { list.list.ResourceBarrier(&barriers) };
+    }
+
+    /// With sharing passed in, not read from the process's environment:
+    /// host lists take turns on allocators, one open on each at a time; the
+    /// allocator a closed list was recorded on takes the next list; a list
+    /// cleared as in the pool holds none until it is opened again; lists
+    /// recorded one after another on one allocator run; a list dropped
+    /// while open lets its allocator go. Run once with
+    /// `VICTORY_D3D12_DEBUG=1`, the debug layer said nothing (T20.3).
+    #[test]
+    fn host_lists_on_shared_allocators_take_turns_and_run() {
+        let Some(host) = super::host() else { return };
+        let a = host.make_list_on(true).unwrap();
+        let b = host.make_list_on(true).unwrap();
+        let (on_a, on_b) = (a.shared_slot(), b.shared_slot());
+        assert!(a.shares() && b.shares());
+        assert!(on_a.is_some_and(|(_, open)| open), "{on_a:?}");
+        assert!(on_b.is_some_and(|(_, open)| open), "{on_b:?}");
+        let slot = on_a.unwrap().0;
+        assert_ne!(
+            Some(slot),
+            on_b.map(|s| s.0),
+            "one open list on an allocator"
+        );
+        record(&a);
+        a.close();
+        assert_eq!(
+            a.shared_slot(),
+            Some((slot, false)),
+            "the closed recording is kept"
+        );
+        let c = host.make_list_on(true).unwrap();
+        assert_eq!(
+            c.shared_slot(),
+            Some((slot, true)),
+            "the next list, on the same allocator"
+        );
+        record(&b);
+        record(&c);
+        c.close();
+        b.close();
+        host.execute(&[&a, &b, &c]);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        // Cleared as in the pool: no recording kept, not open.
+        a.clear();
+        assert_eq!(a.shared_slot(), None);
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(a.list.open_state(), (false, false), "cleared");
+        a.open();
+        assert!(a.shared_slot().is_some_and(|(_, open)| open));
+        #[cfg(feature = "diagnostics")]
+        assert_eq!(a.list.open_state(), (true, true), "opened");
+        record(&a);
+        a.close();
+        // A reset lets go and opens again in one.
+        b.reset();
+        assert!(b.shared_slot().is_some_and(|(_, open)| open));
+        record(&b);
+        b.close();
+        c.reset();
+        c.close();
+        host.execute(&[&a, &b, &c]);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        let d = host.make_list_on(true).unwrap();
+        record(&d);
+        drop(d);
+        drop((a, b, c));
+        // Every recording let go: the next list's allocator is free, reset
+        // when taken, and what is recorded on it runs.
+        let e = host.make_list_on(true).unwrap();
+        record(&e);
+        e.close();
+        host.execute(&[&e]);
+        // SAFETY: a plain query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    /// Without sharing a host list keeps an allocator of its own and holds
+    /// no shared one, through its close and reset, as before.
+    #[test]
+    fn a_host_list_without_sharing_keeps_its_own_allocator() {
+        let Some(host) = super::host() else { return };
+        let list = host.make_list_on(false).unwrap();
+        assert!(!list.shares());
+        assert_eq!(list.shared_slot(), None);
+        record(&list);
+        list.close();
+        list.reset();
+        assert!(!list.shares());
+        assert_eq!(list.shared_slot(), None);
+    }
+
+    /// What host lists cost in the PC's memory shared with the card, each
+    /// on an allocator of its own and on shared ones: 512 made, each with
+    /// 1,600 calls recorded (about what a list records in play, L36),
+    /// closed and kept alive. A measurement with a check; run alone with
+    /// `cargo test --locked -p victory-gpu --lib -- --ignored --nocapture
+    /// host_lists_on_shared_allocators_take_less_shared_memory`.
+    #[test]
+    #[ignore = "measurement"]
+    fn host_lists_on_shared_allocators_take_less_shared_memory() {
+        let Some(host) = super::host() else { return };
+        const LISTS: usize = 512;
+        const CALLS: usize = 1600;
+        let in_use = || host.video_memory().map_or(0, |m| m[3]) as i64;
+        let cost = |shared: bool| {
+            let start = in_use();
+            let lists: Vec<super::HostList> = (0..LISTS)
+                .map(|_| {
+                    let list = host.make_list_on(shared).unwrap();
+                    for _ in 0..CALLS {
+                        record(&list);
+                    }
+                    list.close();
+                    list
+                })
+                .collect();
+            let used = in_use() - start;
+            drop(lists);
+            used
+        };
+        let own = cost(false);
+        let shared = cost(true);
+        let mb = |b: i64| b as f64 / f64::from(1 << 20);
+        println!(
+            "{LISTS} host lists, {CALLS} calls each, closed and alive: each on its own allocator \
+             {:.0} MB shared ({:.0} KB a list), on shared allocators {:.0} MB ({:.0} KB a list)",
+            mb(own),
+            mb(own) * 1024.0 / LISTS as f64,
+            mb(shared),
+            mb(shared) * 1024.0 / LISTS as f64,
+        );
+        assert!(shared * 4 < own, "shared {shared} bytes, own {own} bytes");
     }
 }
 
@@ -5281,17 +5839,39 @@ impl Host {
     }
 
     fn make_list(&self) -> windows::core::Result<HostList> {
-        // SAFETY: plain object creation.
+        self.make_list_on(shared_allocators())
+    }
+
+    /// A host list, open, on an allocator of its own or on a shared one
+    /// (`shared`, [`shared_allocators`]).
+    fn make_list_on(&self, shared: bool) -> windows::core::Result<HostList> {
+        // SAFETY: plain object creation; a shared allocator taken has no
+        // other list open on it.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let (allocator, list, recording) = if shared {
+                let (slot, allocator) = take_shared_allocator(Some(self))?;
+                let made: windows::core::Result<ID3D12GraphicsCommandList> = self
+                    .device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None);
+                match made {
+                    Ok(list) => (None, list, Some(SharedRecording { slot, open: true })),
+                    Err(e) => {
+                        let_go_shared(slot, true);
+                        return Err(e);
+                    }
+                }
+            } else {
+                let allocator: ID3D12CommandAllocator = self
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None,
+                )?;
+                (Some(allocator), list, None)
+            };
             let prelude = OnceLock::new();
             // (A prelude on the submission's allocator is made at the first
             // submission that needs one.)
@@ -5326,6 +5906,7 @@ impl Host {
             }
             Ok(HostList {
                 allocator,
+                shared: Mutex::new(recording),
                 list: rec::Rec::new(list),
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -7655,6 +8236,16 @@ impl HostList {
             ));
         }
         self.list.closed();
+        if !self.shares() {
+            return;
+        }
+        // On a shared allocator: the next list may open on it, and the
+        // recording is kept until the list lets it go.
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(recording) = shared.as_mut().filter(|r| r.open) {
+            recording.open = false;
+            shared_pool().closed(recording.slot);
+        }
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -7680,12 +8271,79 @@ impl HostList {
     }
 
     /// Only after the list's last submission finished (every one is waited
-    /// for).
+    /// for): its own allocator is reset here, and with shared allocators
+    /// its recording is let go, which lets the allocator be reset once no
+    /// other list's recording is kept on it ([`SharedAllocators`]). Each
+    /// caller: the title's list `Reset` (`crate::list`: its host list was
+    /// run in place by a waited submission, or it is a closed one taken at
+    /// the reset), `crate::list::recycle` (after a waited submission, or a
+    /// flight's landing plus the bury lag, [`land`]), the card's steps'
+    /// list taken from their pool (after its flight landed) and the
+    /// present's copy (after a waited submission, or once [`FINISHED`]
+    /// reaches its flight).
     pub(crate) fn reset(&self) {
         self.changed_something();
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let _resetting = crate::timeline::span("resetting a host list");
+        self.clear_recording();
+        self.reopen();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::ResetNs,
+            started.elapsed().as_nanos() as u64,
+        );
+    }
+
+    /// With shared allocators: the first part of [`HostList::reset`], with
+    /// the same callers' guarantee. What the list kept for its commands
+    /// goes and its recording is let go; the list stays closed, holding no
+    /// allocator, until [`HostList::open`] (`crate::list::recycle`).
+    pub(crate) fn clear(&self) {
+        self.changed_something();
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let _clearing = crate::timeline::span("clearing a host list");
+        self.clear_recording();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::ResetNs,
+            started.elapsed().as_nanos() as u64,
+        );
+    }
+
+    /// With shared allocators: the second part of [`HostList::reset`], for
+    /// a list [`HostList::clear`] left closed. It opens on a shared
+    /// allocator, with nothing recorded (`crate::list::fresh_list`).
+    pub(crate) fn open(&self) {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
+        let _opening = crate::timeline::span("opening a host list");
+        self.reopen();
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(
+            crate::copystat::C::ResetNs,
+            started.elapsed().as_nanos() as u64,
+        );
+    }
+
+    /// Whether the list records on shared allocators
+    /// ([`shared_allocators`]), and is reset in two parts in the pool.
+    pub(crate) fn shares(&self) -> bool {
+        self.allocator.is_none()
+    }
+
+    /// The slot of the shared allocator its recording is on, and whether
+    /// the list is open on it (tests).
+    #[cfg(test)]
+    fn shared_slot(&self) -> Option<(usize, bool)> {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared.as_ref().map(|r| (r.slot, r.open))
+    }
+
+    /// What the list kept for its commands goes ([`HostList::reset`]), and
+    /// its recording on a shared allocator.
+    fn clear_recording(&self) {
         self._alive.used();
         // What it recorded since its last reset, unless it was parked:
         // closed empty when its title list was sent.
@@ -7711,11 +8369,20 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        self.let_go_recording();
+    }
+
+    /// The list opens again with nothing recorded: on its own allocator,
+    /// reset first, or on a shared one ([`HostList::open_on_shared`]).
+    fn reopen(&self) {
         // SAFETY: the list is not executing.
-        let reset = unsafe {
-            self.allocator
-                .Reset()
-                .and_then(|()| self.list.Reset(&self.allocator, None))
+        let reset = match &self.allocator {
+            Some(allocator) => unsafe {
+                allocator
+                    .Reset()
+                    .and_then(|()| self.list.Reset(allocator, None))
+            },
+            None => self.open_on_shared(),
         };
         if let Err(e) = reset {
             fail(format_args!("a host command list did not reset ({e})"));
@@ -7724,8 +8391,43 @@ impl HostList {
         // open again with nothing recorded.)
         let _ = self.list.take_calls();
         self.list.opened();
-        #[cfg(feature = "diagnostics")]
-        crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// The list opens on a shared allocator ([`take_shared_allocator`]),
+    /// having let go of any recording it still kept.
+    fn open_on_shared(&self) -> windows::core::Result<()> {
+        self.let_go_recording();
+        let (slot, allocator) = take_shared_allocator(made_host())?;
+        // SAFETY: a closed list that is not executing; no other list is
+        // open on the allocator.
+        match unsafe { self.list.Reset(&allocator, None) } {
+            Ok(()) => {
+                let open = SharedRecording { slot, open: true };
+                *self.shared.lock().unwrap_or_else(|e| e.into_inner()) = Some(open);
+                Ok(())
+            }
+            Err(e) => {
+                let_go_shared(slot, true);
+                Err(e)
+            }
+        }
+    }
+
+    /// With shared allocators: the list lets go of its recording
+    /// ([`SharedAllocators::let_go`]), at a reset or when it is dropped. A
+    /// list still open is closed first, without what is held: what it
+    /// recorded never runs, and no allocator is reset while a list records
+    /// on it.
+    fn let_go_recording(&self) {
+        if !self.shares() {
+            return;
+        }
+        let recording = self.shared.lock().unwrap_or_else(|e| e.into_inner()).take();
+        let Some(recording) = recording else { return };
+        if recording.open {
+            self.list.close_unrun();
+        }
+        let_go_shared(recording.slot, recording.open);
     }
 
     /// The list is now at `now` ([`Where`], the memory line).

@@ -148,6 +148,23 @@ impl Rec {
         self.open.closed();
     }
 
+    /// Closes a list let go while open (shared allocators), without what is
+    /// held: what it recorded never runs, and the barriers held may name
+    /// resources gone by now. Closed, it no longer keeps its allocator from
+    /// a reset or another list. A failure leaves it open; the device is
+    /// lost then.
+    pub(crate) fn close_unrun(&self) {
+        self.held
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clear();
+        self.any.store(false, Relaxed);
+        // SAFETY: our list, recording.
+        let _ = unsafe { self.list.Close() };
+        self.closed();
+    }
+
     /// The calls on the list since the last time this was asked (`Deref`
     /// counts every use, `Close` and `Reset` among them); 0 outside
     /// diagnostics builds.

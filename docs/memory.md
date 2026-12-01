@@ -357,6 +357,24 @@ relying on it.
   frames and more slots read as zeros meanwhile; `0` on a smaller PC makes
   them all at once, as before. The `heap pass: slots deferred over the copy
   budget` line says when slots wait.
+- `VICTORY_SHARED_ALLOCATORS=1`: host lists record on command allocators
+  they share in turn, not each on its own (`crates/victory-gpu/src/host.rs`,
+  `shared_allocators`, `SharedAllocators`); off by default, on any PC,
+  until an A/B run shows it holds. Each host list's own allocator keeps
+  its first block of commands, about 1 MiB of the PC's memory shared with
+  the card, and some 1,100 host lists are alive in play, while only the
+  80–170 idle in the pool and 0–8 recording are open (part 2 of the plan,
+  L22 and L36). With it, a list takes an allocator when it opens (made, or
+  reset to record again) and gives it back to the next list when it
+  closes; at most one list is open on an allocator, and one takes at most
+  16 lists before it is reset. An allocator is reset only once every list
+  recorded on it was reset or dropped, each after its last submission
+  finished; at most 16 are kept free. Idle lists in the pool wait closed,
+  holding none, and open when taken. 512 lists of 1,600 calls each, closed
+  and alive, took 512 MB of that memory on their own allocators and 63 MB
+  on shared ones (`host_lists_on_shared_allocators_take_less_shared_memory`,
+  an ignored test). The `memory, host lists:` line then ends with the
+  shared allocators (see below).
 
 ## Running
 
@@ -402,7 +420,7 @@ the highest value seen for the process figures.
 | `memory map (` | Committed bytes by kind and how much of each is in physical memory. |
 | `memory map, other private allocations by size` | The rest, grouped by allocation size: the sizes name their owners. |
 | `memory, what holds it: ` | Host lists, their scratch chunks and upload buffers, windows of title memory, our own allocations. |
-| `memory, host lists: ` | Host lists by where they are, the calls they record, those the sweep destroyed, and those open now with, of them, those with nothing recorded since they were opened: they size what host lists sharing allocators would give back (see below). |
+| `memory, host lists: ` | Host lists by where they are, the calls they record, those the sweep destroyed, and those open now with, of them, those with nothing recorded since they were opened: they size what host lists sharing allocators would give back (see below). With `VICTORY_SHARED_ALLOCATORS=1`, then the allocators they share: alive, open, filling, full and free. |
 | `memory, window holders: ` | What keeps windows of title memory from the sweep that lets idle ones go. Clones of a window: the heap buffer pass, buried lists (settled flights not given back yet), lists of flights still in the line, the card's plans and steps, and elsewhere (lists being recorded or queued). References to its buffer: slots of the title's heap, our dynamic slots, lists in the line, other references (retired, per-thread views). Then a recent ask. A window may have several holders. "Free to go" is what the next sweep may let go (none with `VICTORY_SWEEP=0`); "held by the heap pass and the title's slots alone" is what nothing else holds. "Left out" names what was busy and not counted. A list lets its refreshes of windows go when it lands, so buried lists hold windows only through what their shaders write, their root views and their copies done on the card. |
 | `memory by category` | The summary by category (approximate and overlapping, not a sum). |
 | `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did; the process band's Floor shows as `high`, with High's budget; with `VICTORY_PACE_HEAP_PASS=1`, with `budget_mb=0`: no new copies in Floor). Such lines for many seconds in a row mean slots read as zeros that long. |
@@ -431,9 +449,11 @@ memory (4 MiB, write-back).
 
 ### Host lists
 
-Each host list is a D3D12 command list with its own allocator. An allocator
-keeps the memory of its largest recording through its resets, and D3D12 does
-not say how big an allocator is. The `memory, host lists:` line shows:
+Each host list is a D3D12 command list with its own allocator (with
+`VICTORY_SHARED_ALLOCATORS=1`, allocators the host lists share in turn). An
+allocator keeps the memory of its largest recording through its resets, and
+D3D12 does not say how big an allocator is. The `memory, host lists:` line
+shows:
 
 - **Where the lists are**, and the counts add up to the lists alive:
   - *idle in the pool*: kept for reuse, at most 512 lists or 256 MiB of
@@ -458,7 +478,8 @@ not say how big an allocator is. The `memory, host lists:` line shows:
   kept), and the scratch they kept. All zero on a larger PC and with
   `VICTORY_SWEEP=0`.
 - **Open now**: the lists made or reset and not closed since (idle lists in
-  the pool are kept open), and of them those with nothing recorded since
+  the pool are kept open, but with `VICTORY_SHARED_ALLOCATORS=1`), and of
+  them those with nothing recorded since
   they were opened (no call on the list yet; `crates/victory-gpu/src/host/rec.rs`,
   `OPEN`). Each host list has an allocator of its own, which keeps its
   first block of commands, about 1 MiB of the PC's memory shared with the
@@ -467,6 +488,13 @@ not say how big an allocator is. The `memory, host lists:` line shows:
   at once, and none for those with nothing recorded if lists were opened at
   their first call: the two figures size what sharing them would give back
   (part 2 of the plan, L22 and L34).
+- **Allocators the host lists share**, only with
+  `VICTORY_SHARED_ALLOCATORS=1` (above): those alive, and of them those
+  with a list open, those filling (no list open, fewer than 16 lists since
+  their reset: they take the next list), those full (16 lists since their
+  reset: they wait for every list recorded on them to be reset or dropped)
+  and those free (reset when taken). Many full ones mean lists kept long
+  pin the allocators they were recorded on.
 
 ## Comparing two runs
 
