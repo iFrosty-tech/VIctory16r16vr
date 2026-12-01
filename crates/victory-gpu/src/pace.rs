@@ -396,7 +396,8 @@ pub(crate) fn band() -> Band {
 /// The band for a brake of T17 named by its own switch
 /// (`VICTORY_PACE_PIPELINES` and the like): `Some` only where pacing, with
 /// the brake's switch on (`switch_on`: not `0`, or `1` for the brakes
-/// that make the title's threads wait; read once per name), once the thread
+/// that make the title's threads wait or hold content back; read once per
+/// name), once the thread
 /// has sampled; `None` otherwise, and the caller keeps its path from before.
 pub fn brake(switch: &str) -> Option<Band> {
     brake_for(pacing(), || brake_on(switch), sampled)
@@ -434,11 +435,25 @@ fn brake_on(switch: &str) -> bool {
 /// bury lag carries it, part 2 of the 16 GB plan, L8 and L13).
 const WAITING_BRAKES: [&str; 2] = [FLOOR_SWITCH, crate::host::PACE_SUBMIT_SWITCH];
 
+/// The brakes that hold content back in Floor: textures picked by index get
+/// no new host copy (T17.5) and the heap pass makes no new copies (T17.6),
+/// so their slots show black or read zeros until the band leaves Floor. On
+/// a PC of 16 GB it does not leave it in play, and the room around the
+/// player was drawn black all through a 45-minute run (run 33); with these
+/// two off, it was drawn, at 104 ms a frame against 111, for 0.9 GB more of
+/// the PC's memory shared with the card (runs 35 and 36, part 2 of the 16 GB
+/// plan, L28).
+const CONTENT_BRAKES: [&str; 2] = [
+    crate::residency::PACE_TEXTURES_SWITCH,
+    crate::draw::HEAP_PASS_FLOOR_SWITCH,
+];
+
 /// Whether the brake named `name` is on, its switch set to `value`: those
-/// that make the title's threads wait ([`WAITING_BRAKES`]) only at `1`,
-/// every other unless `0`.
+/// that make the title's threads wait ([`WAITING_BRAKES`]) and those that
+/// hold content back ([`CONTENT_BRAKES`]) only at `1`, every other unless
+/// `0`.
 fn switch_on(name: &str, value: Option<&OsStr>) -> bool {
-    if WAITING_BRAKES.contains(&name) {
+    if WAITING_BRAKES.contains(&name) || CONTENT_BRAKES.contains(&name) {
         value.is_some_and(|v| v == "1")
     } else {
         !off(value)
@@ -1200,15 +1215,31 @@ mod tests {
         assert_eq!(crate::host::PACE_SUBMIT_SWITCH, "VICTORY_PACE_SUBMIT");
     }
 
+    /// The brakes that hold content back in Floor, textures picked by index
+    /// (T17.5) and the heap pass's new copies (T17.6), are off unless their
+    /// switch is `1`.
+    #[test]
+    fn the_brakes_that_hold_content_back_are_off_unless_set_to_1() {
+        for name in ["VICTORY_PACE_TEXTURES", "VICTORY_PACE_HEAP_PASS"] {
+            assert!(!switch_on(name, None), "{name} unset");
+            assert!(!switch_on(name, Some(OsStr::new("0"))), "{name}=0");
+            assert!(!switch_on(name, Some(OsStr::new(""))), "{name} empty");
+            assert!(switch_on(name, Some(OsStr::new("1"))), "{name}=1");
+        }
+        assert_eq!(
+            crate::residency::PACE_TEXTURES_SWITCH,
+            "VICTORY_PACE_TEXTURES"
+        );
+        assert_eq!(
+            crate::draw::HEAP_PASS_FLOOR_SWITCH,
+            "VICTORY_PACE_HEAP_PASS"
+        );
+    }
+
     /// Every other brake is on unless its switch is `0`, as before.
     #[test]
     fn the_other_brakes_are_on_unless_set_to_0() {
-        for name in [
-            "VICTORY_PACE_TEXTURES",
-            "VICTORY_PACE_HEAP_PASS",
-            "VICTORY_PACE_DSTORAGE",
-            "VICTORY_PACE_PIPELINES",
-        ] {
+        for name in ["VICTORY_PACE_DSTORAGE", "VICTORY_PACE_PIPELINES"] {
             assert!(switch_on(name, None), "{name} unset");
             assert!(!switch_on(name, Some(OsStr::new("0"))), "{name}=0");
             assert!(switch_on(name, Some(OsStr::new("1"))), "{name}=1");

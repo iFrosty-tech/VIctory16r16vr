@@ -82,10 +82,15 @@ levels and exit marks of the sweep's band (`crates/victory-gpu/src/host.rs`,
 Moves up are immediate; any move down waits 200 ms in the band. The heap
 pass and the sweep count Floor as High, their own rules stay, and a set
 `VICTORY_HEAP_PASS_MB` still wins; the heap pass's line names Floor
-`high`. In Floor, though, the heap pass makes no new copies (a budget of 0,
-`budget_mb=0` on its line): slots whose copy is not there stay null and the
-next pass looks at them first; `VICTORY_PACE_HEAP_PASS=0` keeps the High
-budget there. Until the thread's first sample, they
+`high`, with High's budget. With `VICTORY_PACE_HEAP_PASS=1` (T17.6), in Floor
+the heap pass makes no new copies (a budget of 0, `budget_mb=0` on its line):
+slots whose copy is not there stay null and the next pass looks at them first.
+It is off by default, since on a 16 GB PC the band stays in Floor all through
+play, so those slots stayed null all through play: with it and the brake on
+textures picked by index (below), the room around the player was drawn black
+for the whole of a 45-minute run, and with both off it was drawn, at 104 ms a
+frame against 111, for 0.9 GB more of the PC's memory shared with the card
+(part 2 of the 16 GB plan, runs 35 and 36). Until the thread's first sample, they
 sample on their own. Each change logs a `memory, pace:` line (below), in
 every build. `VICTORY_PACE=0` starts no thread: each samples on its own, as
 on a larger PC, and every brake that reads this band is off.
@@ -112,8 +117,8 @@ The 250 ms limit is for the relay's second stage (the default) only: with
 a submission at the most still waits for everything in the air, with no
 limit. Unset (or `0`), 256 and the wait with no limit, as on a larger PC.
 
-A brake on textures picked by index reads the band
-(`crates/victory-gpu/src/residency.rs`, `prefetch_limit_for`;
+With `VICTORY_PACE_TEXTURES=1` (T17.5), a brake on textures picked by index
+reads the band (`crates/victory-gpu/src/residency.rs`, `prefetch_limit_for`;
 `crates/victory-gpu/src/resource.rs`, `picked_room`). The pass that stages
 them stages at most 32 MiB a frame in High and none in Floor; in Calm and
 Watch its budget is as before. In Floor it also makes no new host copy of
@@ -125,8 +130,9 @@ pass's start and again at each 32 MiB the pass stages, for both the refusal
 and the budget: a pass that began in Calm or Watch takes the High or Floor
 budget as soon as the band rises, and a budget is never raised within a pass.
 The `textures picked by index: none new in the Floor RAM band` line says,
-once, that it held some. `VICTORY_PACE_TEXTURES=0` turns this brake off
-alone.
+once, that it held some. Unset (or `0`) it is off, as the heap pass's above
+and for the same reason: the pass stages textures picked by index as before
+T17.5, in every band.
 
 DirectStorage starts requests by this band
 (`crates/victory-hle/src/modules/dstorage.rs`, `admits`). In Calm and Watch,
@@ -399,10 +405,10 @@ the highest value seen for the process figures.
 | `memory, host lists: ` | Host lists by where they are, the calls they record, and those the sweep destroyed (see below). |
 | `memory, window holders: ` | What keeps windows of title memory from the sweep that lets idle ones go. Clones of a window: the heap buffer pass, buried lists (settled flights not given back yet), lists of flights still in the line, the card's plans and steps, and elsewhere (lists being recorded or queued). References to its buffer: slots of the title's heap, our dynamic slots, lists in the line, other references (retired, per-thread views). Then a recent ask. A window may have several holders. "Free to go" is what the next sweep may let go (none with `VICTORY_SWEEP=0`); "held by the heap pass and the title's slots alone" is what nothing else holds. "Left out" names what was busy and not counted. A list lets its refreshes of windows go when it lands, so buried lists hold windows only through what their shaders write, their root views and their copies done on the card. |
 | `memory by category` | The summary by category (approximate and overlapping, not a sum). |
-| `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did; the process band's Floor shows as `high`, with `budget_mb=0`: no new copies in Floor, unless `VICTORY_PACE_HEAP_PASS=0`, which keeps High's budget). Such lines for many seconds in a row mean slots read as zeros that long. |
+| `heap pass: slots deferred over the copy budget` | At most once a second, while a pass over the heap's buffer views holds slots back over its copy budget: the slots held back (`deferred`; null until a later pass makes them), those the pass before held back (`before`), the new copies it made (`made_mb`), its budget (`budget_mb`) and the RAM band that chose it (`band`; `set` when `VICTORY_HEAP_PASS_MB` did; the process band's Floor shows as `high`, with High's budget; with `VICTORY_PACE_HEAP_PASS=1`, with `budget_mb=0`: no new copies in Floor). Such lines for many seconds in a row mean slots read as zeros that long. |
 | `memory, pace: the process RAM band changed` | In every build, where little RAM limits the budgets and not with `VICTORY_PACE=0`: once at the first sample (`from=unsampled`), then at each change of the process RAM band. The bands (`from`, `to`: `calm`, `watch`, `high` or `floor`), then free RAM (`free_mb`), commit headroom (`headroom_mb`), the working set (`working_mb`), private bytes (`private_mb`), the free RAM the trend projects 1 s ahead (`projected_mb`; free RAM when it does not fall) and, once the device is made, the PC's memory shared with the card in use (`shared_mb`: the in-use figure of the non-local group, as the `video memory as the system counts it` lines give it, asked at the change only). |
 | `memory, pace: a submission stopped waiting for fewer lists in the air after 250 ms` | In every build, where little RAM limits the budgets, in the process band's High or Floor, with the relay's second stage (only with `VICTORY_PACE_SUBMIT=1`; not with `VICTORY_PACE=0` or a set `VICTORY_LATE_WAIT_LISTS`): at most once a second, when a submission sent ahead stopped waiting for fewer lists in the air after 250 ms and went on (`crates/victory-gpu/src/host.rs`, `late_wait_for`). The lists in the air then (`lists`), the count it waited to go under (`most`: 64 in High, 16 in Floor) and the band (`band`). Lines every second mean the title's submissions wait up to 250 ms each, and lists pile up toward 256, where the wait has no limit again. |
-| `textures picked by index: none new in the Floor RAM band` | Once, the first time the brake on textures picked by index (`VICTORY_PACE_TEXTURES`) holds their new host copies back in the Floor band of the process RAM band, while the card has room. They wait and show their texture later. |
+| `textures picked by index: none new in the Floor RAM band` | Once, the first time the brake on textures picked by index (only with `VICTORY_PACE_TEXTURES=1`) holds their new host copies back in the Floor band of the process RAM band, while the card has room. They wait and show their texture later. |
 | `memory, pace: the floor band stalls` | Once, in every build, the first time a recording thread waits before a draw in the Floor band (only with `VICTORY_PACE_FLOOR=1`, above), with how long it waited (`slept_ms`). No line: no draw waited. |
 | `GPU heartbeat on` | Once, when the device is made: every 100 ms a thread of ours sends a 4-byte copy and then a fence signal on a copy queue of its own, and times how long the fence takes to complete (`crates/victory-gpu/src/host/heartbeat.rs`). A heartbeat that waits is waited for, never skipped, so a stall is one long heartbeat. If its copy could not be made, the line is a warning and each heartbeat is an empty signal, which does not show a busy copy engine. |
 | `GPU heartbeat slow: ` | A heartbeat that waited 500 ms or more: one line as it passes 500 ms (`had not completed`), and one when it completes (`completed`, its full length). Each has the working set, private bytes, free RAM and commit headroom, and the card's and the shared memory in use against their budgets, at that moment. On this PC the copy takes 0.2 to 0.5 ms while the card has other work, 1.3 to 1.7 ms when it has none, and 8 to 15 ms with two other copy queues keeping the copy engine busy. So the line says the copy engine, or the system's memory manager feeding it, made a 4-byte copy wait that long: the first line's time minus the wait it gives is when the stall began, and the second says how long it lasted. |

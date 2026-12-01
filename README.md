@@ -191,8 +191,8 @@ parts that make memory fastest brake by it.
 ```mermaid
 flowchart TB
     B{{"RAM band, sampled every 50 ms<br/>Calm → Watch → High → Floor"}}
-    B -.-> X["Texture uploads<br/>paced"]
-    B -.-> H["Heap buffer pass copies<br/>capped, none new in Floor"]
+    B -.-> X["Textures picked by index<br/>paced, none new in Floor<br/>(only with VICTORY_PACE_TEXTURES=1)"]
+    B -.-> H["Heap buffer pass copies<br/>capped by band<br/>(none new in Floor only with VICTORY_PACE_HEAP_PASS=1)"]
     B -.-> D["DirectStorage requests<br/>admitted by band"]
     B -.-> L["Lists in the air<br/>fewer in High and Floor<br/>(only with VICTORY_PACE_SUBMIT=1)"]
     B -.-> R["Threads recording new copies<br/>wait in Floor<br/>(only with VICTORY_PACE_FLOOR=1)"]
@@ -206,7 +206,7 @@ flowchart TB
 | Fewer workers | At most 4 for pipelines, DirectStorage and `victory warm` |
 | Card-side copies | Windows of title memory, and copies of title buffers no shader writes, stay on the card alone or in card memory the CPU maps |
 | Let go early | Host lists idle in the pool, relay and read-back buffers unused for 2 s, shaders' host code once the workers drain; lists that have run, and what submissions let go, wait 16 submissions instead of 64 |
-| The RAM band | Textures paced, heap buffer pass copies capped (none new in Floor), DirectStorage requests admitted by band. Two brakes that make the title's threads wait are off unless set to `1`, since the band stays in Floor through play on a 16 GB PC: fewer lists in the air in High and Floor (`VICTORY_PACE_SUBMIT=1`), and a thread that records new copies waits in Floor (`VICTORY_PACE_FLOOR=1`) |
+| The RAM band | Heap buffer pass copies capped by band, DirectStorage requests admitted by band. Four brakes are off unless set to `1`, since the band stays in Floor through play on a 16 GB PC: the two that make the title's threads wait, fewer lists in the air in High and Floor (`VICTORY_PACE_SUBMIT=1`) and a thread that records new copies waits in Floor (`VICTORY_PACE_FLOOR=1`); and the two that hold content back in Floor, no new heap pass copies (`VICTORY_PACE_HEAP_PASS=1`) and textures picked by index paced, none new in Floor (`VICTORY_PACE_TEXTURES=1`), which left the room around the player black all through play |
 | Measure it | A pressure trace every 250 ms and a GPU heartbeat on a copy queue of its own, in diagnostics builds |
 
 Frames that keep to the interval are also presented on the display's refresh.

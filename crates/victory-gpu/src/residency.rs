@@ -220,13 +220,14 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
 const HIGH_PREFETCH: u64 = 32 * MIB;
 
 /// The switch of the brake on textures picked by index (T17.5).
-const PACE_TEXTURES_SWITCH: &str = "VICTORY_PACE_TEXTURES";
+pub(crate) const PACE_TEXTURES_SWITCH: &str = "VICTORY_PACE_TEXTURES";
 
 /// The process band for the brake on textures picked by index (T17.5):
 /// [`crate::pace::brake`] with the brake's switch, [`PACE_TEXTURES_SWITCH`].
-/// `None` where little RAM does not limit the budgets, with the switch or
-/// `VICTORY_PACE` at `0`, or before the band's first sample: the heap
-/// texture pass is then as it was.
+/// `None` where little RAM does not limit the budgets, with the switch
+/// unset or not `1` (the default: on a 16 GB PC the band stays in Floor all
+/// through play), with `VICTORY_PACE=0`, or before the band's first sample:
+/// the heap texture pass is then as it was.
 pub(crate) fn texture_brake() -> Option<Band> {
     crate::pace::brake(PACE_TEXTURES_SWITCH)
 }
@@ -338,7 +339,7 @@ mod tests {
         }
     }
 
-    /// Calm and Watch, and no band (not pacing, `VICTORY_PACE_TEXTURES=0`,
+    /// Calm and Watch, and no band (not pacing, `VICTORY_PACE_TEXTURES` not `1`,
     /// `VICTORY_PACE=0`, or before the first sample), keep the limit as it was.
     #[test]
     fn prefetch_in_calm_or_watch_or_without_a_band_is_as_before() {
@@ -387,10 +388,10 @@ mod tests {
         }
     }
 
-    /// The brake reads its own switch: no band with `VICTORY_PACE_TEXTURES=0`,
+    /// The brake reads its own switch: no band unless `VICTORY_PACE_TEXTURES=1`,
     /// with `VICTORY_PACE=0`, or where little RAM does not limit the budgets
-    /// (a run with a switch at `0` checks that side); otherwise the process
-    /// band, once the sampler has sampled. With the switch at `0` where
+    /// (a run with the switch unset checks that side); otherwise the process
+    /// band, once the sampler has sampled. With the switch not `1` where
     /// pacing, it waits for the sampler's first sample before it asks, so a
     /// brake that ignored its switch would give a band and fail, whatever
     /// test ran first.
@@ -405,8 +406,8 @@ mod tests {
             })
         }
         assert_eq!(PACE_TEXTURES_SWITCH, "VICTORY_PACE_TEXTURES");
-        let zero = std::env::var_os(PACE_TEXTURES_SWITCH).is_some_and(|v| v == "0");
-        if zero || !crate::pace::pacing() {
+        let one = std::env::var_os(PACE_TEXTURES_SWITCH).is_some_and(|v| v == "1");
+        if !one || !crate::pace::pacing() {
             if crate::pace::pacing() {
                 let sampled = within_2_s(|| crate::pace::shared_band().is_some());
                 assert!(sampled, "no band 2 s after the first ask");
