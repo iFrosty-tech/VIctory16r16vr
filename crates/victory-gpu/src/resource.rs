@@ -936,6 +936,15 @@ fn place<'a>(
     total
 }
 
+/// Committed resources whose memory from the title's allocator was zeroed
+/// on the CPU ([`Memory::for_resource`]) since the start: how many and
+/// their bytes in heaps for the GPU alone, then how many and their bytes in
+/// the others (diagnostics builds; the memory line). Zeroing brings every
+/// page into the working set (`ram-16gb.md` T8).
+#[cfg(feature = "diagnostics")]
+pub(crate) static ZEROED: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 /// Zeroed host memory standing in for GPU memory.
 pub(crate) struct Memory {
     ptr: NonNull<u8>,
@@ -1016,6 +1025,14 @@ impl Memory {
             NonNull::new(alloc(layout.size(), attributes).cast::<u8>()).ok_or(E_OUTOFMEMORY)?;
         // SAFETY: the allocator handed out `size` bytes.
         unsafe { ptr.as_ptr().write_bytes(0, layout.size()) };
+        #[cfg(feature = "diagnostics")]
+        {
+            const DEFAULT_HEAP: u32 = 1;
+            let at = if heap_kind == DEFAULT_HEAP { 0 } else { 2 };
+            use std::sync::atomic::Ordering::Relaxed;
+            ZEROED[at].fetch_add(1, Relaxed);
+            ZEROED[at + 1].fetch_add(layout.size() as u64, Relaxed);
+        }
         Ok(Memory {
             ptr,
             layout,
