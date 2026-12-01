@@ -86,6 +86,13 @@ memory back in the Floor band: with them, the room around the player was never
 drawn on the 16 GB PC, only the player and the yard through the window. Now the
 scene is drawn whole, at about 106 ms a frame.
 
+One more step is ready but off by default: with `VICTORY_SHARED_ALLOCATORS=1`
+the host lists themselves share command allocators, about 150 instead of one
+each for some 1,100 lists. In a 20-minute run it held at 107 ms a frame with no
+device loss, and the memory shared with the card stayed at 4.0 to 4.2 GB, about
+1 GB under the default. It becomes the default once it degrades instead of
+ending the process when an allocator cannot be made under memory pressure.
+
 Measured with the diagnostics build (`-LowRam -Build diag`) and with the
 release build a player runs (`-LowRam`), which draws the scene whole at about
 104 ms a frame (9.6 fps) on the new defaults. Every change aimed at the 16 GB PC is
@@ -220,6 +227,10 @@ flowchart TB
 | The RAM band | Heap buffer pass copies capped by band, DirectStorage requests admitted by band. Four brakes are off unless set to `1`, since the band stays in Floor through play on a 16 GB PC: the two that make the title's threads wait, fewer lists in the air in High and Floor (`VICTORY_PACE_SUBMIT=1`) and a thread that records new copies waits in Floor (`VICTORY_PACE_FLOOR=1`); and the two that hold content back in Floor, no new heap pass copies (`VICTORY_PACE_HEAP_PASS=1`) and textures picked by index paced, none new in Floor (`VICTORY_PACE_TEXTURES=1`), which left the room around the player black all through play |
 | Measure it | A pressure trace every 250 ms and a GPU heartbeat on a copy queue of its own, in diagnostics builds |
 
+To try on a 16 GB PC: `VICTORY_SHARED_ALLOCATORS=1` lets host lists share
+command allocators, about 1 GB less of the memory shared with the card in a
+20-minute run (off by default for now).
+
 Frames that keep to the interval are also presented on the display's refresh.
 The switches, the budgets and how to compare two runs:
 [docs/memory.md](docs/memory.md).
@@ -259,7 +270,8 @@ measurements are in [docs/findings.md](docs/findings.md).
 - **On the 16 GB PC, the intro's next scenes come near the memory budgets**:
   in a 33-minute run the PC's memory shared with the card went over its budget
   by about 100 MB as the intro moved on to its next scenes (before the shared
-  preludes gave back 0.8 GB of it), and the working set peaks at about 12 GB in
+  preludes gave back 0.8 GB of it, and `VICTORY_SHARED_ALLOCATORS=1` about
+  1 GB more), and the working set peaks at about 12 GB in
   the first two minutes. An unattended run stays on the first scene (it held
   45 minutes), so a run through those scenes on the new defaults is still to be
   made; see [Where it stands](#where-it-stands-2026-12-01).
